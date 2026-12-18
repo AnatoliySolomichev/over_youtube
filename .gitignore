@@ -1,0 +1,16 @@
+.venv/
+vendor/
+__pycache__/
+*.pyc
+
+# Секреты и сессии Telegram — никогда в git.
+config.toml
+*.session
+*.session-journal
+
+# Локальные данные.
+data/
+archive/
+*.db
+*.db-wal
+*.db-shm

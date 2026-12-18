@@ -1,0 +1,34 @@
+# Сервер-пульт на арендованной машине.
+#
+#   sudo cp systemd/ytarchive-hub.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ytarchive-hub
+#
+# Логи:
+#   journalctl -u ytarchive-hub -f
+#
+# Путь и пользователя ниже поправь под свой сервер.
+
+[Unit]
+Description=YouTube archive hub (Telegram)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ytarchive
+WorkingDirectory=/opt/ytarchive
+ExecStart=/opt/ytarchive/.venv/bin/python -m ytarchive run
+Restart=always
+RestartSec=10
+
+# Токен бота и общий секрет лежат в config.toml — ограничиваем доступ
+# процесса ко всему остальному.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ytarchive/data
+
+[Install]
+WantedBy=multi-user.target

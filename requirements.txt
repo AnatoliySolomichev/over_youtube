@@ -1,0 +1,25 @@
+# Ядро скачивания. Нужно агенту (домашний ПК); серверу — только чтобы
+# показывать вес форматов на кнопках.
+#
+# curl-cffi обязателен для impersonation: без него YouTube отвечает 429/403.
+# Верхняя граница версии не случайна — свежие yt-dlp помечает как
+# unsupported и молча игнорирует.
+yt-dlp>=2026.7.4
+curl-cffi>=0.5.10,<0.14
+
+# Решатель JS-задач YouTube. Одного deno мало: без этого пакета yt-dlp
+# пишет "n challenge solving failed: Some formats may be missing" — часть
+# качеств просто не появляется в списке.
+yt-dlp-ejs>=0.8
+
+# PO token provider. Без него YouTube не отдаёт субтитры вообще:
+# "Subtitles for these languages are missing: en, ru".
+# Требует запущенный сервер провайдера — см. docker-compose.yml.
+bgutil-ytdlp-pot-provider>=1.3.1
+
+# Telegram-бот (сервер) и HTTP-обмен между сервером и ПК.
+aiogram>=3.13
+aiohttp>=3.9
+
+# Теги внутри медиафайлов.
+mutagen>=1.47

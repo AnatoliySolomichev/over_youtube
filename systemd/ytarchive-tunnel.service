@@ -1,0 +1,43 @@
+# SSH-туннель от домашнего ПК к серверу.
+#
+# Нужен, чтобы агент дотянулся до hub, не выставляя его порт в интернет:
+# hub слушает только 127.0.0.1 на сервере, а сюда попадает через туннель.
+#
+#   cp systemd/ytarchive-tunnel.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ytarchive-tunnel
+#
+# Проверить: curl -s http://127.0.0.1:8099/health
+#
+# Порт и хост поправь, если менял их в config.toml.
+#
+# ytarchive-hub — псевдоним сервера из ~/.ssh/config:
+#   Host ytarchive-hub
+#       HostName <адрес сервера>
+#       User <пользователь>
+# BatchMode=yes не даёт ssh спрашивать пароль, поэтому нужен вход по ключу.
+
+[Unit]
+Description=SSH tunnel to ytarchive hub
+After=network-online.target
+Wants=network-online.target
+# Агент без туннеля работать не сможет, поэтому поднимаем туннель раньше.
+Before=ytarchive-agent.service
+
+[Service]
+Type=simple
+# ServerAliveInterval роняет соединение, если сервер перестал отвечать,
+# и systemd поднимает туннель заново. Без этого он умеет «зависать»
+# живым с виду, но мёртвым по сути.
+ExecStart=/usr/bin/ssh -N \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=3 \
+    -o ExitOnForwardFailure=yes \
+    -o BatchMode=yes \
+    -L 8099:127.0.0.1:8099 \
+    ytarchive-hub
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,37 @@
+# Агент на домашнем ПК: забирает задания у сервера и качает.
+#
+# Ставится как пользовательский сервис — так он работает от твоего имени,
+# и скачанные файлы принадлежат тебе, а не root:
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp systemd/ytarchive-agent.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ytarchive-agent
+#
+# Чтобы агент работал и без входа в сессию (например, ПК включён, но ты
+# не залогинился в KDE):
+#   sudo loginctl enable-linger $USER
+#
+# Смотреть, что происходит:
+#   journalctl --user -u ytarchive-agent -f
+
+[Unit]
+Description=YouTube archive agent
+# Качать без сети бессмысленно, но и падать не надо: агент сам переживает
+# недоступность сервера и повторяет попытки.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/my/projects/youtube_download
+ExecStart=%h/my/projects/youtube_download/.venv/bin/python -m ytarchive run
+Restart=always
+RestartSec=30
+
+# Скачивание не должно мешать работе за компьютером.
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

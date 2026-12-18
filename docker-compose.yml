@@ -1,0 +1,23 @@
+# PO token provider.
+#
+# Единственный контейнер во всём проекте, и он не имеет отношения к медиа:
+# видео и аудио складываются прямо на диск, минуя Docker. Здесь Docker
+# уместен потому, что провайдер — чужой сервис на Node, который проще
+# держать изолированно, чем ставить в систему.
+#
+# Без него YouTube не отдаёт субтитры («Subtitles for these languages are
+# missing: en, ru») и роняет загрузку видео ошибкой 403.
+#
+#   docker compose up -d      запустить
+#   docker compose logs -f    посмотреть, что происходит
+#   docker compose pull       обновить (YouTube ломает обход регулярно)
+
+services:
+  pot-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: bgutil-provider
+    restart: unless-stopped
+    # Наружу не выставляем: ходит к нему только yt-dlp с этой же машины.
+    ports:
+      - "127.0.0.1:4416:4416"
+    init: true
