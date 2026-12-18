@@ -12,6 +12,11 @@
 #   docker compose logs -f    посмотреть, что происходит
 #   docker compose pull       обновить (YouTube ломает обход регулярно)
 
+# Имя проекта задано явно: по умолчанию Docker берёт его из имени папки,
+# и после переименования папки контейнер с тем же container_name
+# столкнулся бы со старым.
+name: over_youtube
+
 services:
   pot-provider:
     image: brainicism/bgutil-ytdlp-pot-provider:latest

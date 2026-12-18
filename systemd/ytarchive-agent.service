@@ -24,8 +24,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/my/projects/youtube_download
-ExecStart=%h/my/projects/youtube_download/.venv/bin/python -m ytarchive run
+# Путь к папке проекта; поправь, если она лежит в другом месте.
+WorkingDirectory=%h/my/projects/github/AnatoliySolomichev/over_youtube
+ExecStart=%h/my/projects/github/AnatoliySolomichev/over_youtube/.venv/bin/python -m ytarchive run
 Restart=always
 RestartSec=30
 
