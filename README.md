@@ -1,4 +1,7 @@
-# Личный архив YouTube
+# over_youtube
+
+Личный архив YouTube, из которого вырастает свой клиент: Android-приложение
+с лентой подписок без рекламы. План — в [ROADMAP.md](ROADMAP.md).
 
 Кидаешь ссылку в свой Telegram-канал → выбираешь качество кнопкой → видео,
 транскрипты на русском и английском, обложка, главы и твой комментарий
@@ -58,7 +61,7 @@
 Нужен Python 3.11+, Docker, а на домашнем ПК ещё ffmpeg и rsync.
 
 ```bash
-git clone <репозиторий> && cd youtube_download
+git clone <репозиторий> && cd over_youtube
 ./scripts/setup.sh          # venv, зависимости, deno в vendor/
 docker compose up -d        # PO token provider
 cp config.example.toml config.toml
