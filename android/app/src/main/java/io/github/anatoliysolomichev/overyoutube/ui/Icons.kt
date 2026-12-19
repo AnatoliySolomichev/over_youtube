@@ -49,6 +49,23 @@ object Icons {
         moveTo(8f, 5.5f); lineTo(18.5f, 12f); lineTo(8f, 18.5f); close()
     }
 
+    val Archive = icon("archive") {
+        moveTo(4f, 5f); lineTo(20f, 5f); lineTo(20f, 9f); lineTo(4f, 9f); close()
+        moveTo(5.5f, 9f); lineTo(5.5f, 19f); lineTo(18.5f, 19f); lineTo(18.5f, 9f)
+        moveTo(10f, 13f); lineTo(14f, 13f)
+    }
+
+    val Trash = icon("trash") {
+        moveTo(4.5f, 7f); lineTo(19.5f, 7f)
+        moveTo(9.5f, 7f); lineTo(9.5f, 4.5f); lineTo(14.5f, 4.5f); lineTo(14.5f, 7f)
+        moveTo(6.5f, 7f); lineTo(7.5f, 19.5f); lineTo(16.5f, 19.5f); lineTo(17.5f, 7f)
+    }
+
+    val Back = icon("back") {
+        moveTo(19f, 12f); lineTo(5f, 12f)
+        moveTo(11.5f, 5.5f); lineTo(5f, 12f); lineTo(11.5f, 18.5f)
+    }
+
     val Share = icon("share") {
         moveTo(12f, 15f); lineTo(12f, 4f)
         moveTo(8f, 8f); lineTo(12f, 4f); lineTo(16f, 8f)

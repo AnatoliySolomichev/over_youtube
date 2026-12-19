@@ -28,6 +28,16 @@ fun relativeTime(epochSeconds: Double?, nowMillis: Long = System.currentTimeMill
     }
 }
 
+/** 48_300_000 → «46 МБ», 3_400_000_000 → «3,2 ГБ». */
+fun humanBytes(bytes: Long): String {
+    val mb = bytes / 1024.0 / 1024.0
+    return when {
+        mb < 1 -> "меньше 1 МБ"
+        mb < 1024 -> "%.0f МБ".format(RU, mb)
+        else -> "%.1f ГБ".format(RU, mb / 1024)
+    }
+}
+
 /** 75 → «1:15», 3725 → «1:02:05». */
 fun clock(totalSeconds: Double): String {
     val s = totalSeconds.toLong().coerceAtLeast(0)

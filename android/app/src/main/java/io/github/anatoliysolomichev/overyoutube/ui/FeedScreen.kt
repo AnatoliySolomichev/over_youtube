@@ -72,7 +72,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
-fun FeedScreen(vm: FeedViewModel = viewModel()) {
+fun FeedScreen(vm: FeedViewModel = viewModel(), onOpenPc: () -> Unit = {}) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
@@ -80,6 +80,7 @@ fun FeedScreen(vm: FeedViewModel = viewModel()) {
     val scope = rememberCoroutineScope()
     var menuFor by remember { mutableStateOf<FeedItem?>(null) }
     var confirmOlder by remember { mutableStateOf<FeedItem?>(null) }
+    var archiveFor by remember { mutableStateOf<FeedItem?>(null) }
 
     // Свежая лента при каждом возвращении в приложение.
     LifecycleResumeEffect(Unit) {
@@ -109,8 +110,10 @@ fun FeedScreen(vm: FeedViewModel = viewModel()) {
                 when (event) {
                     is FeedViewModel.Event.Marked -> {
                         // 10 секунд: четырёх не хватает, если смахиваешь несколько подряд.
+                        val label = if (event.state == "watched") "Просмотрено" else "Не интересно"
                         val result = snackbar.showSnackbar(
-                            message = if (event.state == "watched") "Просмотрено" else "Не интересно",
+                            // Копия на ПК сама не удаляется — напоминаем, что ждёт решения.
+                            message = if (event.item.cache == "cached") "$label · копия на ПК ждёт решения" else label,
                             actionLabel = "Отменить",
                             duration = SnackbarDuration.Long,
                         )
@@ -153,6 +156,11 @@ fun FeedScreen(vm: FeedViewModel = viewModel()) {
                     }
                 },
                 actions = {
+                    state.pc?.let { pc ->
+                        TextButton(onClick = onOpenPc) {
+                            Text(if (pc.undecided > 0) "ПК · ${pc.undecided}" else "ПК")
+                        }
+                    }
                     IconButton(onClick = { vm.load(pulled = true) }) {
                         Icon(Icons.Refresh, contentDescription = "Обновить")
                     }
@@ -209,10 +217,22 @@ fun FeedScreen(vm: FeedViewModel = viewModel()) {
             item = item,
             onDismiss = { menuFor = null },
             onOpen = { openInYouTube(context, item) },
+            onShare = { shareVideo(context, item) },
+            onArchive = { vm.prepareArchive(); archiveFor = item },
+            onDeletePc = if (item.cache == "cached") ({ vm.deleteFromPc(item) }) else null,
             onMark = { vm.mark(item, it) },
             onMove = { vm.move(item, it) },
             onMarkOlder = { confirmOlder = item },
-            onShare = { shareVideo(context, item) },
+        )
+    }
+
+    archiveFor?.let { item ->
+        ArchiveDialog(
+            item = item,
+            profiles = state.meta.profiles,
+            defaultProfile = state.meta.defaultProfile,
+            onDismiss = { archiveFor = null },
+            onConfirm = { comment, profile -> vm.archive(item, comment, profile); archiveFor = null },
         )
     }
 
@@ -303,11 +323,13 @@ private fun SwipeHint(color: Color, icon: ImageVector, label: String, alignment:
 }
 
 @Composable
-private fun VideoRow(
+internal fun VideoRow(
     item: FeedItem,
     fresh: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    /** Вместо даты — например, «просмотрено · 312 МБ» на экране «На ПК». */
+    note: String? = null,
 ) {
     // Непрозрачный фон: под строкой лежит подсказка свайпа.
     Surface(color = MaterialTheme.colorScheme.surface) {
@@ -331,6 +353,10 @@ private fun VideoRow(
                     modifier = Modifier.fillMaxSize(),
                 )
                 if (item.isShort) Tag("Shorts", Modifier.align(Alignment.TopStart).padding(4.dp))
+                when (item.cache) {
+                    "cached" -> Tag("на ПК", Modifier.align(Alignment.TopEnd).padding(4.dp))
+                    "delete" -> Tag("удаляется", Modifier.align(Alignment.TopEnd).padding(4.dp))
+                }
                 if (item.state == "started" && item.position > 0) {
                     Tag("▶ ${clock(item.position)}", Modifier.align(Alignment.BottomEnd).padding(4.dp))
                     val duration = item.duration
@@ -364,7 +390,7 @@ private fun VideoRow(
                         Spacer(Modifier.width(5.dp))
                     }
                     Text(
-                        relativeTime(item.publishedAt),
+                        note ?: relativeTime(item.publishedAt),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -375,7 +401,7 @@ private fun VideoRow(
 }
 
 @Composable
-private fun Tag(text: String, modifier: Modifier = Modifier) {
+internal fun Tag(text: String, modifier: Modifier = Modifier) {
     Text(
         text,
         modifier = modifier
@@ -405,14 +431,18 @@ private fun FreshPill(count: Int, modifier: Modifier = Modifier, onClick: () -> 
 }
 
 @Composable
-private fun ItemMenu(
+internal fun ItemMenu(
     item: FeedItem,
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
-    onMark: (String) -> Unit,
-    onMove: (Int?) -> Unit,
-    onMarkOlder: () -> Unit,
     onShare: () -> Unit,
+    onArchive: () -> Unit,
+    /** Только если ролик лежит на ПК. */
+    onDeletePc: (() -> Unit)? = null,
+    // Пункты ленты; на экране «На ПК» их нет.
+    onMark: ((String) -> Unit)? = null,
+    onMove: ((Int?) -> Unit)? = null,
+    onMarkOlder: (() -> Unit)? = null,
 ) {
     // Любой пункт закрывает меню.
     fun then(action: () -> Unit): () -> Unit = { onDismiss(); action() }
@@ -430,30 +460,38 @@ private fun ItemMenu(
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
             )
             MenuEntry(Icons.Play, "Открыть в YouTube", then(onOpen))
-            MenuEntry(Icons.ArrowUp, "Отложить в самый верх", then { onMove(null) })
-            Row(
-                Modifier.fillMaxWidth().padding(start = 64.dp, end = 16.dp, bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("на", style = MaterialTheme.typography.bodyLarge)
-                for (n in listOf(3, 5, 10, 20)) {
-                    OutlinedButton(
-                        onClick = then { onMove(n) },
-                        contentPadding = PaddingValues(horizontal = 14.dp),
-                    ) { Text("$n") }
+            if (onMove != null) {
+                MenuEntry(Icons.ArrowUp, "Отложить в самый верх", then { onMove(null) })
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 64.dp, end = 16.dp, bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("на", style = MaterialTheme.typography.bodyLarge)
+                    for (n in listOf(3, 5, 10, 20)) {
+                        OutlinedButton(
+                            onClick = then { onMove(n) },
+                            contentPadding = PaddingValues(horizontal = 14.dp),
+                        ) { Text("$n") }
+                    }
                 }
             }
-            MenuEntry(Icons.Check, "Просмотрено", then { onMark("watched") })
-            MenuEntry(Icons.Close, "Не интересно", then { onMark("dismissed") })
-            MenuEntry(Icons.Check, "Отметить просмотренным всё ниже", then(onMarkOlder))
+            MenuEntry(Icons.Archive, "В архив…", then(onArchive))
+            if (onDeletePc != null) MenuEntry(Icons.Trash, "Удалить с ПК", then(onDeletePc))
+            if (onMark != null) {
+                MenuEntry(Icons.Check, "Просмотрено", then { onMark("watched") })
+                MenuEntry(Icons.Close, "Не интересно", then { onMark("dismissed") })
+            }
+            if (onMarkOlder != null) {
+                MenuEntry(Icons.Check, "Отметить просмотренным всё ниже", then(onMarkOlder))
+            }
             MenuEntry(Icons.Share, "Поделиться", then(onShare))
         }
     }
 }
 
 @Composable
-private fun MenuEntry(icon: ImageVector, text: String, onClick: () -> Unit) {
+internal fun MenuEntry(icon: ImageVector, text: String, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 24.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,

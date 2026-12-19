@@ -3,7 +3,10 @@ package io.github.anatoliysolomichev.overyoutube.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.anatoliysolomichev.overyoutube.data.Api
+import io.github.anatoliysolomichev.overyoutube.data.ArchiveBody
+import io.github.anatoliysolomichev.overyoutube.data.CacheResponse
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
+import io.github.anatoliysolomichev.overyoutube.data.Meta
 import io.github.anatoliysolomichev.overyoutube.data.MarkOlderBody
 import io.github.anatoliysolomichev.overyoutube.data.MoveBody
 import io.github.anatoliysolomichev.overyoutube.data.StateBody
@@ -28,6 +31,10 @@ class FeedViewModel : ViewModel() {
         val error: String? = null,
         /** Ролики, появившиеся с прошлой загрузки, — для плашки «↑ N новых». */
         val fresh: Set<String> = emptySet(),
+        /** Что лежит на домашнем ПК; null — ещё не загружено. */
+        val pc: CacheResponse? = null,
+        /** Профили качества для «В архив». */
+        val meta: Meta = Meta(listOf("360p", "480p", "720p", "audio", "text")),
     )
 
     sealed interface Event {
@@ -83,6 +90,64 @@ class FeedViewModel : ViewModel() {
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             _state.update { it.copy(loading = false, refreshing = false, error = Api.describe(e)) }
+            return
+        }
+        loadPc()
+    }
+
+    /** Что лежит на ПК — для кнопки «ПК» и её экрана. */
+    suspend fun loadPc() {
+        try {
+            val pc = Api.feed.cache()
+            _state.update { it.copy(pc = pc) }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            // Старый сервер без ленты на ПК — просто не показываем кнопку.
+        }
+    }
+
+    fun refreshPc() {
+        viewModelScope.launch { loadPc() }
+    }
+
+    private var metaLoaded = false
+
+    private suspend fun ensureMeta() {
+        if (metaLoaded) return
+        runCatching { Api.feed.meta() }.getOrNull()?.takeIf { it.profiles.isNotEmpty() }?.let { meta ->
+            _state.update { it.copy(meta = meta) }
+            metaLoaded = true
+        }
+    }
+
+    fun prepareArchive() {
+        viewModelScope.launch { ensureMeta() }
+    }
+
+    /** «В архив»: как ссылка с комментарием в Telegram. Из ленты ролик уходит. */
+    fun archive(item: FeedItem, comment: String, profile: String) {
+        viewModelScope.launch {
+            try {
+                Api.feed.archive(item.videoId, ArchiveBody(comment.trim(), profile))
+                _state.update { s -> s.copy(items = s.items.filterNot { it.videoId == item.videoId }) }
+                _events.emit(Event.Message("В архив: ${item.title.orEmpty().take(60)}"))
+                fetch()
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    /** «Удалить с ПК»: файл сотрёт агент, когда выйдет на связь. */
+    fun deleteFromPc(item: FeedItem) {
+        viewModelScope.launch {
+            try {
+                Api.feed.deleteFromPc(item.videoId)
+                _events.emit(Event.Message("С ПК удалится: ${item.title.orEmpty().take(60)}"))
+                fetch()
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
         }
     }
 

@@ -36,6 +36,28 @@ data class FeedItem(
     @SerialName("is_short") val isShort: Boolean = false,
     val source: String = "rss",
     val thumbnail: String = "",
+    /** Копия на домашнем ПК: cached — лежит, delete — стирается; null — нет. */
+    val cache: String? = null,
+    @SerialName("cache_bytes") val cacheBytes: Long? = null,
+)
+
+/** Что лежит на ПК: сперва ждущее решения. */
+@Serializable
+data class CacheResponse(
+    val items: List<FeedItem> = emptyList(),
+    val count: Int = 0,
+    val bytes: Long = 0,
+    /** Просмотрено или отклонено, а копия ещё на ПК — ждёт решения. */
+    val undecided: Int = 0,
+)
+
+@Serializable
+data class ArchiveBody(val comment: String, val profile: String? = null)
+
+@Serializable
+data class Meta(
+    val profiles: List<String> = emptyList(),
+    @SerialName("default_profile") val defaultProfile: String = "360p",
 )
 
 @Serializable
@@ -86,6 +108,18 @@ interface FeedApi {
 
     @POST("api/refresh")
     suspend fun refresh(): RefreshResponse
+
+    @POST("api/feed/{id}/archive")
+    suspend fun archive(@Path("id") videoId: String, @Body body: ArchiveBody): FeedItem
+
+    @POST("api/feed/{id}/cache/delete")
+    suspend fun deleteFromPc(@Path("id") videoId: String): FeedItem
+
+    @GET("api/cache")
+    suspend fun cache(): CacheResponse
+
+    @GET("api/meta")
+    suspend fun meta(): Meta
 }
 
 object Api {
