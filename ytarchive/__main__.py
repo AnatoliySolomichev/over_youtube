@@ -7,17 +7,21 @@
     python -m ytarchive status          что в буфере
     python -m ytarchive backup          перенести на внешний диск
     python -m ytarchive find <текст>    поиск по транскриптам
+    python -m ytarchive import-takeout <zip>  подписки и история из Takeout
+    python -m ytarchive feed            лента подписок с сервера
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import shutil
 import sys
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 from . import backup as backupmod
@@ -130,6 +134,9 @@ def cmd_doctor(cfg, _args) -> int:
               'сгенерируй: python -c "import secrets; '
               'print(secrets.token_urlsafe(32))"')
         print(f"  · слушать будет {cfg.hub.listen_host}:{cfg.hub.listen_port}")
+        print("  · API ленты для телефона пускает по "
+              + ("[hub].app_token и [hub].token" if cfg.hub.app_token
+                 else "[hub].token (свой app_token не задан)"))
     else:
         check("[agent].token", bool(cfg.agent.token),
               "должен совпадать с [hub].token на сервере")
@@ -302,6 +309,180 @@ def cmd_find(cfg, args) -> int:
     return 0
 
 
+class HubApiError(Exception):
+    pass
+
+
+def _hub_request(cfg, method: str, path: str, payload: dict | None = None) -> dict:
+    """Запрос к API ленты на сервере — с домашнего ПК, через тот же
+    туннель, по которому ходит агент."""
+    request = urllib.request.Request(
+        f"{cfg.agent.hub_url}{path}",
+        data=None if payload is None else json.dumps(payload).encode(),
+        method=method,
+        headers={
+            "Authorization": f"Bearer {cfg.agent.token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 and path.startswith("/api/"):
+            raise HubApiError(
+                "на сервере старая версия без ленты — обнови hub"
+            ) from None
+        detail = exc.read().decode(errors="replace")[:300]
+        raise HubApiError(f"сервер ответил {exc.code}: {detail}") from None
+    except (urllib.error.URLError, OSError) as exc:
+        raise HubApiError(
+            f"сервер {cfg.agent.hub_url} недоступен: {exc} — туннель поднят?"
+        ) from None
+
+
+def _date(ts: float | None) -> str:
+    return datetime.fromtimestamp(ts).strftime("%d.%m.%Y") if ts else "—"
+
+
+def cmd_import_takeout(cfg, args) -> int:
+    """Подписки и история просмотров из Google Takeout — в ленту на сервере.
+
+    Разбирается здесь же, а на сервер уходят только id каналов и роликов:
+    сам архив Takeout никуда не отправляется.
+    """
+    from . import takeout
+
+    paths = [Path(p).expanduser() for p in args.paths]
+    missing = [str(p) for p in paths if not p.exists()]
+    if missing:
+        print(f"Нет такого файла: {', '.join(missing)}", file=sys.stderr)
+        return 1
+
+    data = takeout.load(paths)
+    for line in data.files:
+        print(f"  {line}")
+    stamps = [ts for ts in data.watched.values() if ts]
+    print(f"\nПодписок: {len(data.subscriptions)}")
+    print(f"Роликов в истории просмотров: {len(data.watched)}"
+          + (f" (с {_date(min(stamps))} по {_date(max(stamps))})" if stamps else ""))
+    if not data.subscriptions and not data.watched:
+        print("\nНичего не нашлось. Нужны «подписки» и «история» из раздела "
+              "YouTube — см. README, раздел «Лента подписок».", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        for channel_id, title in list(data.subscriptions.items())[:20]:
+            print(f"  {title or '(без названия)'}  {channel_id}")
+        if len(data.subscriptions) > 20:
+            print(f"  … и ещё {len(data.subscriptions) - 20}")
+        return 0
+
+    subscriptions = list(data.subscriptions.items())
+    watched = list(data.watched.items())
+
+    if cfg.role == "hub":
+        from .feed import Feed
+
+        db = Database(cfg.db_path)
+        try:
+            result = Feed(db.conn).import_data(subscriptions, watched)
+        finally:
+            db.close()
+    else:
+        # Историю шлём кусками: за годы набираются десятки тысяч роликов,
+        # а сервер не принимает запросы больше мегабайта.
+        chunk = 5000
+        batches = [watched[i:i + chunk]
+                   for i in range(0, len(watched), chunk)] or [[]]
+        result: dict = {}
+        try:
+            for n, batch in enumerate(batches):
+                part = _hub_request(cfg, "POST", "/api/import", {
+                    "subscriptions": [
+                        {"channel_id": c, "title": t} for c, t in subscriptions
+                    ] if n == 0 else [],
+                    "watched": [
+                        {"video_id": v, "watched_at": ts} for v, ts in batch
+                    ],
+                })
+                for key, value in part.items():
+                    total = key.endswith("_total")
+                    result[key] = value if total else result.get(key, 0) + value
+        except HubApiError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+
+    print(f"\nНовых подписок:            {result['subscriptions_added']}"
+          f" (всего {result['subscriptions_total']})")
+    print(f"Добавлено в историю:       {result['history_added']}")
+    if result.get("feed_marked"):
+        print(f"Отмечено в ленте:          {result['feed_marked']}")
+    print("\nРолики каналов появятся в ленте при ближайшем обходе RSS — "
+          "в течение минуты-двух.")
+    return 0
+
+
+def cmd_feed(cfg, args) -> int:
+    """Показывает ленту — проверить, что сервер её собирает."""
+    shorts = not args.no_shorts
+    channels = None
+    try:
+        if cfg.role == "hub":
+            from .feed import Feed, Refresher
+
+            db = Database(cfg.db_path)
+            try:
+                feed = Feed(db.conn)
+                if args.refresh:
+                    stats = asyncio.run(Refresher(
+                        feed, interval=cfg.feed.refresh_minutes * 60,
+                        pause=cfg.feed.request_pause_seconds,
+                    ).run_once(force=True))
+                    print(f"Проверено каналов: {stats['checked']}, новых роликов: "
+                          f"{stats['new']}, ошибок: {stats['errors']}\n")
+                if args.channels:
+                    channels = feed.channels()
+                items = feed.items(shorts=shorts)
+            finally:
+                db.close()
+        else:
+            if args.refresh:
+                started = _hub_request(cfg, "POST", "/api/refresh").get("started")
+                print("Сервер начал обход каналов — новое появится через "
+                      "минуту-другую.\n" if started else "Обход уже идёт.\n")
+            if args.channels:
+                channels = _hub_request(cfg, "GET", "/api/channels")["channels"]
+            items = _hub_request(
+                cfg, "GET", f"/api/feed?shorts={int(shorts)}"
+            )["items"]
+    except HubApiError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    if channels is not None:
+        print(f"Подписок: {len(channels)}")
+        for ch in channels:
+            status = f"ошибка: {ch['error']}" if ch["error"] else (
+                f"проверен {_date(ch['ok_at'])}" if ch["ok_at"] else "ещё не проверялся")
+            print(f"  {ch['title'] or ch['channel_id']}: "
+                  f"непросмотренных {ch['unwatched']}, {status}")
+        print()
+
+    print(f"В ленте непросмотренных: {len(items)}")
+    if items:
+        print("Следующие по порядку (снизу вверх):")
+    # Лента идёт сверху вниз, а смотрится снизу вверх — показываем с конца.
+    for n, item in enumerate(reversed(items[-args.limit:] if args.limit else items), 1):
+        extra = " · Shorts" if item["is_short"] else ""
+        if item["state"] == "started":
+            extra += f" · остановился на {int(item['position']) // 60} мин"
+        print(f"{n:4}. {_date(item['published_at'])}  "
+              f"{item['channel_title']} — {item['title']}{extra}")
+        print(f"      https://youtu.be/{item['video_id']}")
+    return 0
+
+
 def cmd_run(cfg, _args) -> int:
     """Запускает ту часть, что указана в role."""
     if cfg.role == "hub":
@@ -352,6 +533,25 @@ def main(argv: list[str] | None = None) -> int:
     p_find = sub.add_parser("find", help="поиск по транскриптам")
     p_find.add_argument("query", nargs="+")
 
+    p_imp = sub.add_parser(
+        "import-takeout",
+        help="подписки и история просмотров из Google Takeout — в ленту",
+    )
+    p_imp.add_argument("paths", nargs="+",
+                       help="zip или tgz от Takeout, папка или отдельные файлы")
+    p_imp.add_argument("-n", "--dry-run", action="store_true",
+                       help="только показать, что нашлось, ничего не отправлять")
+
+    p_feed = sub.add_parser("feed", help="лента подписок с сервера")
+    p_feed.add_argument("-n", "--limit", type=int, default=20,
+                        help="сколько роликов показать (0 — все)")
+    p_feed.add_argument("--refresh", action="store_true",
+                        help="сначала обойти все каналы")
+    p_feed.add_argument("--channels", action="store_true",
+                        help="показать подписки и ошибки RSS")
+    p_feed.add_argument("--no-shorts", action="store_true",
+                        help="без Shorts")
+
     args = parser.parse_args(argv)
     _log(args.verbose)
 
@@ -364,7 +564,8 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "doctor": cmd_doctor, "run": cmd_run, "channel": cmd_channel,
         "get": cmd_get, "status": cmd_status, "backup": cmd_backup,
-        "find": cmd_find,
+        "find": cmd_find, "import-takeout": cmd_import_takeout,
+        "feed": cmd_feed,
     }
     return handlers[args.command](cfg, args)
 

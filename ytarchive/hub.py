@@ -18,10 +18,12 @@ import time
 
 from aiohttp import web
 
+from . import api as apimod
 from . import bot as botmod
 from . import links, storage, tags as tagmod, ytdlp
 from .config import Config
 from .db import Database
+from .feed import Feed, Refresher
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +43,13 @@ class Hub:
 
         self.cfg = cfg
         self.db = Database(cfg.db_path)
+        # Лента подписок для приложения — в той же базе, что очередь архива.
+        self.feed = Feed(self.db.conn)
+        self.refresher = Refresher(
+            self.feed,
+            interval=cfg.feed.refresh_minutes * 60,
+            pause=cfg.feed.request_pause_seconds,
+        )
 
         from aiogram import Bot
         from aiogram.client.default import DefaultBotProperties
@@ -189,6 +198,10 @@ class Hub:
             web.post("/tasks/result", self.handle_result),
             web.post("/agent/status", self.handle_status),
         ])
+        app.add_routes(apimod.AppApi(
+            self.feed, [self.cfg.hub.token, self.cfg.hub.app_token],
+            self.refresher,
+        ).routes())
         return app
 
     # --- запуск --------------------------------------------------------
@@ -206,9 +219,11 @@ class Hub:
             self.cfg.hub.listen_port,
         )
 
+        refresher = asyncio.create_task(self.refresher.loop())
         try:
             await self.dp.start_polling(self.bot, handle_signals=False)
         finally:
+            refresher.cancel()
             await runner.cleanup()
 
     async def shutdown(self) -> None:

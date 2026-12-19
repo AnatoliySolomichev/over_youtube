@@ -22,6 +22,14 @@ class HubConfig:
     listen_port: int = 8080
     token: str = ""
     choice_window_seconds: float = 90
+    # Токен приложения на телефоне. Пусто — API ленты пускает по token.
+    app_token: str = ""
+
+
+@dataclass(frozen=True)
+class FeedConfig:
+    refresh_minutes: float = 5
+    request_pause_seconds: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -83,6 +91,7 @@ class Config:
     tools: ToolsConfig
     tags: TagsConfig
     path: Path
+    feed: FeedConfig = field(default_factory=FeedConfig)
 
     @property
     def db_path(self) -> Path:
@@ -116,6 +125,7 @@ def load(path: Path | str | None = None) -> Config:
     dl = raw.get("download", {})
     tl = raw.get("tools", {})
     tg_tags = raw.get("tags", {})
+    fd = raw.get("feed", {})
 
     role = str(raw.get("role", "hub")).lower()
     if role not in {"hub", "agent"}:
@@ -144,6 +154,7 @@ def load(path: Path | str | None = None) -> Config:
             listen_port=int(hb.get("listen_port", 8080)),
             token=hb.get("token", ""),
             choice_window_seconds=float(hb.get("choice_window_seconds", 90)),
+            app_token=hb.get("app_token", ""),
         ),
         agent=AgentConfig(
             hub_url=ag.get("hub_url", "http://127.0.0.1:8080").rstrip("/"),
@@ -176,4 +187,8 @@ def load(path: Path | str | None = None) -> Config:
             similarity_threshold=float(tg_tags.get("similarity_threshold", 0.85)),
         ),
         path=path,
+        feed=FeedConfig(
+            refresh_minutes=float(fd.get("refresh_minutes", 5)),
+            request_pause_seconds=float(fd.get("request_pause_seconds", 1.0)),
+        ),
     )

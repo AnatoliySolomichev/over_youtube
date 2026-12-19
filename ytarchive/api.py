@@ -1,0 +1,232 @@
+"""HTTP API для приложения на телефоне: лента, отметки, подписки.
+
+Работает в процессе hub и пускает по токену: [hub].app_token — телефон,
+[hub].token — домашний ПК, ему можно всё. Пока hub слушает только
+127.0.0.1, API доступно лишь через SSH-туннель; выход в интернет по HTTPS —
+отдельный шаг.
+
+    GET    /api/feed?shorts=1            лента сверху вниз
+    POST   /api/feed                     добавить ролик {video_id | url, title, …}
+    POST   /api/feed/mark-older          {video_id, state, inclusive}
+    POST   /api/feed/{id}/state          {state: new|started|watched|dismissed}
+    POST   /api/feed/{id}/position       {position, duration}
+    POST   /api/feed/{id}/move           {} — в самый верх, {up: N}, {above: id}
+    GET    /api/channels                 подписки
+    POST   /api/channels                 {channel_id | url, title}
+    DELETE /api/channels/{channel_id}
+    POST   /api/import                   {subscriptions: [...], watched: [...]}
+    POST   /api/refresh                  внеочередной обход каналов
+"""
+
+from __future__ import annotations
+
+import hmac
+import math
+import time
+from collections.abc import Awaitable, Callable, Iterable
+
+from aiohttp import web
+
+from . import links
+from .feed import Feed, NotFound, Refresher
+
+Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
+
+
+def _error(status: int, message: str) -> web.Response:
+    return web.json_response({"error": message}, status=status)
+
+
+def _flag(value: object, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _number(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{name}: нужно число")
+    try:
+        number = float(value)
+    except ValueError:
+        raise ValueError(f"{name}: нужно число") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{name}: нужно конечное число")
+    return number
+
+
+def _optional_int(value: object, name: str) -> int | None:
+    return None if value is None else int(_number(value, name))
+
+
+async def _body(request: web.Request) -> dict:
+    if not request.can_read_body:
+        return {}
+    data = await request.json()
+    if not isinstance(data, dict):
+        raise ValueError("ожидается JSON-объект")
+    return data
+
+
+class AppApi:
+    def __init__(self, feed: Feed, tokens: Iterable[str],
+                 refresher: Refresher | None = None):
+        self.feed = feed
+        self._tokens = [t.encode() for t in tokens if t]
+        self.refresher = refresher
+
+    def routes(self) -> list[web.RouteDef]:
+        g = self._guarded
+        return [
+            web.get("/api/feed", g(self.get_feed)),
+            web.post("/api/feed", g(self.add_video)),
+            web.post("/api/feed/mark-older", g(self.mark_older)),
+            web.post("/api/feed/{video_id}/state", g(self.set_state)),
+            web.post("/api/feed/{video_id}/position", g(self.set_position)),
+            web.post("/api/feed/{video_id}/move", g(self.move)),
+            web.get("/api/channels", g(self.get_channels)),
+            web.post("/api/channels", g(self.subscribe)),
+            web.delete("/api/channels/{channel_id}", g(self.unsubscribe)),
+            web.post("/api/import", g(self.import_data)),
+            web.post("/api/refresh", g(self.refresh)),
+        ]
+
+    # --- доступ -------------------------------------------------------
+
+    def _authorized(self, request: web.Request) -> bool:
+        header = request.headers.get("Authorization", "")
+        if not header.startswith("Bearer "):
+            return False
+        given = header.removeprefix("Bearer ").encode()
+        # compare_digest — чтобы токен нельзя было подобрать по времени ответа.
+        return any(hmac.compare_digest(given, token) for token in self._tokens)
+
+    def _guarded(self, handler: Handler) -> Handler:
+        async def wrapped(request: web.Request) -> web.StreamResponse:
+            if not self._authorized(request):
+                return _error(401, "unauthorized")
+            try:
+                return await handler(request)
+            except NotFound as exc:
+                return _error(404, str(exc))
+            except ValueError as exc:  # сюда же попадает кривой JSON
+                return _error(400, str(exc))
+        return wrapped
+
+    # --- лента --------------------------------------------------------
+
+    async def get_feed(self, request: web.Request) -> web.Response:
+        items = self.feed.items(shorts=_flag(request.query.get("shorts"), True))
+        return web.json_response({
+            "items": items,
+            "count": len(items),
+            "refreshing": bool(self.refresher and self.refresher.running),
+            "server_time": time.time(),
+        })
+
+    async def add_video(self, request: web.Request) -> web.Response:
+        body = await _body(request)
+        video_id = str(body.get("video_id") or "") or (
+            links.video_id(str(body.get("url") or "")) or ""
+        )
+        published = body.get("published_at")
+        item = self.feed.add_video(
+            video_id,
+            title=str(body.get("title") or ""),
+            channel_id=str(body.get("channel_id") or ""),
+            channel_title=str(body.get("channel_title") or ""),
+            published_at=(None if published is None
+                          else _number(published, "published_at")),
+            duration=_optional_int(body.get("duration"), "duration"),
+            is_short=_flag(body.get("is_short"), False),
+        )
+        return web.json_response(item)
+
+    async def set_state(self, request: web.Request) -> web.Response:
+        body = await _body(request)
+        item = self.feed.set_state(
+            request.match_info["video_id"], str(body.get("state") or "")
+        )
+        if item is None:
+            raise NotFound("этого ролика нет в ленте")
+        return web.json_response(item)
+
+    async def set_position(self, request: web.Request) -> web.Response:
+        body = await _body(request)
+        item = self.feed.set_position(
+            request.match_info["video_id"],
+            _number(body.get("position"), "position"),
+            _optional_int(body.get("duration"), "duration"),
+        )
+        if item is None:
+            raise NotFound("этого ролика нет в ленте")
+        return web.json_response(item)
+
+    async def move(self, request: web.Request) -> web.Response:
+        body = await _body(request)
+        above = body.get("above")
+        item = self.feed.move(
+            request.match_info["video_id"],
+            up=_optional_int(body.get("up"), "up"),
+            above=None if above is None else str(above),
+            shorts=_flag(body.get("shorts"), True),
+        )
+        return web.json_response(item)
+
+    async def mark_older(self, request: web.Request) -> web.Response:
+        body = await _body(request)
+        marked = self.feed.mark_older(
+            str(body.get("video_id") or ""),
+            state=str(body.get("state") or "watched"),
+            inclusive=_flag(body.get("inclusive"), False),
+        )
+        return web.json_response({"marked": marked})
+
+    # --- подписки -----------------------------------------------------
+
+    async def get_channels(self, _request: web.Request) -> web.Response:
+        return web.json_response({"channels": self.feed.channels()})
+
+    async def subscribe(self, request: web.Request) -> web.Response:
+        body = await _body(request)
+        channel_id = links.channel_id(
+            str(body.get("channel_id") or body.get("url") or "")
+        )
+        if not channel_id:
+            raise ValueError(
+                "нужен id канала (UC…) или ссылка youtube.com/channel/UC…"
+            )
+        added = self.feed.subscribe(
+            channel_id, str(body.get("title") or ""), source="app"
+        )
+        return web.json_response({"channel_id": channel_id, "added": added})
+
+    async def unsubscribe(self, request: web.Request) -> web.Response:
+        if not self.feed.unsubscribe(request.match_info["channel_id"]):
+            raise NotFound("такой подписки нет")
+        return web.json_response({"ok": True})
+
+    async def import_data(self, request: web.Request) -> web.Response:
+        body = await _body(request)
+        subscriptions = [
+            (str(s.get("channel_id") or ""), str(s.get("title") or ""))
+            for s in body.get("subscriptions") or [] if isinstance(s, dict)
+        ]
+        watched = [
+            (str(w.get("video_id") or ""),
+             None if w.get("watched_at") is None
+             else _number(w.get("watched_at"), "watched_at"))
+            for w in body.get("watched") or [] if isinstance(w, dict)
+        ]
+        result = self.feed.import_data(
+            subscriptions, watched, source=str(body.get("source") or "takeout")
+        )
+        return web.json_response(result)
+
+    async def refresh(self, _request: web.Request) -> web.Response:
+        if self.refresher is None:
+            return _error(503, "обход каналов не запущен")
+        started = self.refresher.trigger()
+        return web.json_response({"started": started})

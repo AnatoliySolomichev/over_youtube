@@ -14,6 +14,36 @@ _HOSTS = {
 
 _ID_RE = re.compile(r"^[\w-]{11}$")
 
+# Строгие формы для данных, пришедших по API: только ASCII, как у YouTube.
+# Проверяются через fullmatch: «$» в Python пропускает перевод строки в конце.
+_STRICT_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+_CHANNEL_ID_RE = re.compile(r"UC[A-Za-z0-9_-]{22}")
+_CHANNEL_URL_RE = re.compile(
+    r"youtube\.com/channel/(UC[A-Za-z0-9_-]{22})(?![A-Za-z0-9_-])"
+)
+
+
+def is_video_id(text: str) -> bool:
+    return bool(_STRICT_ID_RE.fullmatch(text or ""))
+
+
+def is_channel_id(text: str) -> bool:
+    return bool(_CHANNEL_ID_RE.fullmatch(text or ""))
+
+
+def channel_id(text: str) -> str | None:
+    """id канала из «UC…» или из ссылки youtube.com/channel/UC….
+
+    Ссылки вида youtube.com/@имя сюда не подходят: чтобы узнать по ним id,
+    нужно открыть страницу канала, а её YouTube серверу в дата-центре не
+    отдаёт. Такие ссылки разбирает телефон и присылает уже id.
+    """
+    text = (text or "").strip()
+    if is_channel_id(text):
+        return text
+    found = _CHANNEL_URL_RE.search(text)
+    return found.group(1) if found else None
+
 
 def video_id(url: str) -> str | None:
     """Достаёт id ролика из любой формы ссылки YouTube."""

@@ -1,0 +1,198 @@
+import sqlite3
+import time
+import unittest
+
+from ytarchive.feed import Feed, NotFound
+from ytarchive.rss import Entry
+
+CH = "UC" + "a" * 22
+CH2 = "UC" + "b" * 22
+
+
+def vid(n: int) -> str:
+    return f"VIDEO{n:06d}"   # 11 символов, как у YouTube
+
+
+def entry(n: int, published: float, *, short: bool = False, channel: str = CH,
+          title: str | None = None) -> Entry:
+    return Entry(
+        video_id=vid(n), channel_id=channel, channel_title="Канал",
+        title=title or f"Ролик {n}", published_at=published, is_short=short,
+    )
+
+
+class FeedTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.feed = Feed(self.conn)
+        self.feed.subscribe(CH, "Канал")
+
+    def tearDown(self):
+        self.conn.close()
+
+    def order(self, **kw) -> list[str]:
+        return [i["video_id"] for i in self.feed.items(**kw)]
+
+    def add(self, *numbers: int) -> None:
+        """Ролики с временем публикации 100, 200, … — n-й старше n+1-го."""
+        self.feed.add_entries(entry(n, n * 100) for n in numbers)
+
+    # --- лента --------------------------------------------------------
+
+    def test_newest_on_top(self):
+        self.assertEqual(self.feed.add_entries([entry(1, 100), entry(3, 300),
+                                                entry(2, 200)]), 3)
+        self.assertEqual(self.order(), [vid(3), vid(2), vid(1)])
+
+    def test_watched_before_never_shows_up(self):
+        self.feed.import_data(watched=[(vid(2), None)])
+        self.assertEqual(self.feed.add_entries([entry(1, 100), entry(2, 200)]), 1)
+        self.assertEqual(self.order(), [vid(1)])
+        self.assertEqual(self.feed.get(vid(2))["state"], "watched")
+
+    def test_known_video_keeps_state_gets_new_title(self):
+        self.add(1)
+        self.feed.set_state(vid(1), "watched")
+        self.assertEqual(self.feed.add_entries([entry(1, 100, title="Новое")]), 0)
+        item = self.feed.get(vid(1))
+        self.assertEqual((item["state"], item["title"]), ("watched", "Новое"))
+
+    def test_states(self):
+        self.add(1, 2)
+        self.feed.set_state(vid(1), "dismissed")
+        self.assertEqual(self.order(), [vid(2)])
+        self.feed.set_state(vid(1), "new")           # отмена
+        self.assertEqual(self.order(), [vid(2), vid(1)])
+        with self.assertRaises(ValueError):
+            self.feed.set_state(vid(1), "liked")
+        self.assertIsNone(self.feed.set_state(vid(9), "watched"))
+
+    def test_position_makes_started(self):
+        self.add(1)
+        item = self.feed.set_position(vid(1), 125.5, duration=600)
+        self.assertEqual((item["state"], item["position"], item["duration"]),
+                         ("started", 125.5, 600))
+        self.assertEqual(self.order(), [vid(1)])
+        self.feed.set_state(vid(1), "watched")
+        self.assertEqual(self.feed.set_position(vid(1), 10)["state"], "watched")
+
+    def test_shorts_filter(self):
+        self.feed.add_entries([entry(1, 100), entry(2, 200, short=True)])
+        self.assertEqual(self.order(), [vid(2), vid(1)])
+        self.assertEqual(self.order(shorts=False), [vid(1)])
+
+    def test_unsubscribe_hides_until_resubscribed(self):
+        self.add(1)
+        self.feed.add_video(vid(9))                  # добавлен вручную
+        self.assertTrue(self.feed.unsubscribe(CH))
+        self.assertEqual(self.order(), [vid(9)])
+        self.assertFalse(self.feed.unsubscribe(CH))
+        self.assertTrue(self.feed.subscribe(CH))
+        self.assertEqual(self.order(), [vid(9), vid(1)])
+
+    # --- отложить -----------------------------------------------------
+
+    def test_move_to_top_then_newer_goes_above(self):
+        self.add(1, 2, 3, 4)
+        self.feed.move(vid(1))
+        self.assertEqual(self.order(), [vid(1), vid(4), vid(3), vid(2)])
+        # Вышедшее после «отложить» встаёт выше отложенного.
+        self.feed.add_entries([entry(5, time.time() + 60)])
+        self.assertEqual(self.order()[:2], [vid(5), vid(1)])
+
+    def test_move_up_n(self):
+        self.add(1, 2, 3, 4, 5)
+        self.feed.move(vid(1), up=2)
+        self.assertEqual(self.order(), [vid(5), vid(4), vid(1), vid(3), vid(2)])
+        self.feed.move(vid(2), up=1)
+        self.assertEqual(self.order(), [vid(5), vid(4), vid(1), vid(2), vid(3)])
+        self.feed.move(vid(3), up=99)               # дальше верха — наверх
+        self.assertEqual(self.order()[0], vid(3))
+
+    def test_move_above(self):
+        self.add(1, 2, 3, 4, 5)
+        self.feed.move(vid(1), above=vid(3))
+        self.assertEqual(self.order(), [vid(5), vid(4), vid(1), vid(3), vid(2)])
+        self.feed.move(vid(2), above=vid(5))
+        self.assertEqual(self.order()[0], vid(2))
+
+    def test_move_counts_visible_only(self):
+        self.feed.add_entries([entry(1, 100), entry(2, 200, short=True),
+                               entry(3, 300)])
+        self.feed.move(vid(1), up=1, shorts=False)   # Shorts не видно
+        self.assertEqual(self.order(shorts=False), [vid(1), vid(3)])
+
+    def test_move_errors(self):
+        self.add(1, 2)
+        self.feed.set_state(vid(2), "watched")
+        with self.assertRaises(NotFound):
+            self.feed.move(vid(2))
+        with self.assertRaises(NotFound):
+            self.feed.move(vid(1), above=vid(2))
+        with self.assertRaises(ValueError):
+            self.feed.move(vid(1), up=0)
+
+    def test_mark_older(self):
+        self.add(1, 2, 3, 4, 5)
+        self.assertEqual(self.feed.mark_older(vid(3)), 2)
+        self.assertEqual(self.order(), [vid(5), vid(4), vid(3)])
+        self.assertEqual(self.feed.mark_older(vid(4), inclusive=True,
+                                              state="dismissed"), 2)
+        self.assertEqual(self.order(), [vid(5)])
+        self.assertEqual(self.feed.get(vid(1))["state"], "watched")
+        self.assertEqual(self.feed.get(vid(3))["state"], "dismissed")
+
+    # --- вручную, импорт, обход ---------------------------------------
+
+    def test_add_video_goes_on_top_and_returns_watched(self):
+        self.add(1, 2)
+        self.feed.add_video(vid(7), title="Похожее", channel_id=CH2)
+        self.assertEqual(self.order()[0], vid(7))
+        self.feed.set_state(vid(1), "watched")
+        self.feed.add_video(vid(1))                  # пересмотреть
+        self.assertEqual(self.order()[0], vid(1))
+        self.assertEqual(self.feed.get(vid(1))["state"], "new")
+        for bad in ("не id", vid(1) + "\n", "VIDEO00000Ж"):
+            with self.assertRaises(ValueError):
+                self.feed.add_video(bad)
+        with self.assertRaises(ValueError):
+            self.feed.subscribe(CH + "\n")
+
+    def test_import(self):
+        self.add(1, 2)
+        result = self.feed.import_data(
+            [(CH, "Канал"), (CH2, "Второй"), ("мусор", "")],
+            [(vid(1), 1700000000.0), (vid(5), None), ("мусор", None)],
+        )
+        self.assertEqual(result, {
+            "subscriptions_added": 1, "subscriptions_skipped": 1,
+            "subscriptions_total": 2, "history_added": 2, "feed_marked": 1,
+        })
+        self.assertEqual(self.order(), [vid(2)])
+        again = self.feed.import_data([(CH2, "")], [(vid(1), None)])
+        self.assertEqual((again["subscriptions_added"], again["history_added"]),
+                         (0, 0))
+
+    def test_due_channels_backoff(self):
+        self.feed.subscribe(CH2)
+        self.assertEqual(set(self.feed.due_channels(1800)), {CH, CH2})
+
+        self.feed.record_check(CH, title="Новое имя")
+        self.feed.record_check(CH2, error="HTTP 404")
+        now = time.time()
+        self.assertEqual(self.feed.due_channels(1800, now=now), [])
+        # Удачный ждёт интервал, неудачный — вдвое дольше.
+        self.assertEqual(self.feed.due_channels(1800, now=now + 1900), [CH])
+        self.assertEqual(set(self.feed.due_channels(1800, now=now + 3700)),
+                         {CH, CH2})
+        self.assertEqual(set(self.feed.due_channels(1800, force=True, now=now)),
+                         {CH, CH2})
+
+        channels = {c["channel_id"]: c for c in self.feed.channels()}
+        self.assertEqual(channels[CH]["title"], "Новое имя")
+        self.assertEqual((channels[CH2]["error"], channels[CH2]["fail_count"]),
+                         ("HTTP 404", 1))
+
+
+if __name__ == "__main__":
+    unittest.main()
