@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Три строки ленты и треугольник «смотреть»: лента, которая смотрится по порядку.
+     Всё внутри безопасного круга адаптивной иконки (диаметр 66 из 108). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M31,40h26v6h-26z M31,51h26v6h-26z M31,62h18v6h-18z" />
+    <path
+        android:fillColor="#FFC107"
+        android:pathData="M62,39 L80,54 L62,69 Z" />
+</vector>

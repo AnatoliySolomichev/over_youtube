@@ -1,0 +1,148 @@
+package io.github.anatoliysolomichev.overyoutube.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import io.github.anatoliysolomichev.overyoutube.data.Api
+import io.github.anatoliysolomichev.overyoutube.data.FeedItem
+import io.github.anatoliysolomichev.overyoutube.data.MarkOlderBody
+import io.github.anatoliysolomichev.overyoutube.data.MoveBody
+import io.github.anatoliysolomichev.overyoutube.data.StateBody
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+class FeedViewModel : ViewModel() {
+
+    data class UiState(
+        /** Лента сверху вниз, как отдаёт сервер: первым — самый свежий. */
+        val items: List<FeedItem> = emptyList(),
+        /** Первая загрузка ещё не пришла. */
+        val loading: Boolean = true,
+        /** Потянули ленту вниз — сервер обходит каналы. */
+        val refreshing: Boolean = false,
+        val error: String? = null,
+        /** Ролики, появившиеся с прошлой загрузки, — для плашки «↑ N новых». */
+        val fresh: Set<String> = emptySet(),
+    )
+
+    sealed interface Event {
+        /** Отметили ролик — можно отменить. previous — состояние до отметки. */
+        data class Marked(val item: FeedItem, val state: String) : Event
+        data class Message(val text: String) : Event
+        /** Ролик вернулся в ленту — показать его, даже если он встал за краем экрана. */
+        data class Restored(val videoId: String) : Event
+    }
+
+    private val _state = MutableStateFlow(UiState())
+    val state = _state.asStateFlow()
+
+    private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 8)
+    val events = _events.asSharedFlow()
+
+    private var loadJob: Job? = null
+
+    /** Забирает ленту. pulled — потянули вниз: сначала просим сервер обойти каналы. */
+    fun load(pulled: Boolean = false) {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
+            if (pulled) {
+                _state.update { it.copy(refreshing = true) }
+                runCatching { Api.feed.refresh() }
+            }
+            fetch()
+            if (pulled) {
+                // Обход идёт в фоне; самое свежее обычно приезжает за полминуты.
+                delay(20_000)
+                fetch()
+            }
+        }
+    }
+
+    private suspend fun fetch() {
+        try {
+            val response = Api.feed.feed()
+            _state.update { old ->
+                val known = old.items.mapTo(HashSet()) { it.videoId }
+                // С пустой ленты «новым» считать нечего: это первая загрузка или
+                // повтор после ошибки, а не ролики, вышедшие только что.
+                val fresh = if (old.items.isEmpty()) emptySet() else
+                    response.items.map { it.videoId }.filterTo(HashSet()) { it !in known }
+                old.copy(
+                    items = response.items,
+                    loading = false,
+                    refreshing = false,
+                    error = null,
+                    fresh = old.fresh.intersect(response.items.mapTo(HashSet()) { it.videoId }) + fresh,
+                )
+            }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            _state.update { it.copy(loading = false, refreshing = false, error = Api.describe(e)) }
+        }
+    }
+
+    fun seen(videoId: String) {
+        if (videoId in _state.value.fresh) _state.update { it.copy(fresh = it.fresh - videoId) }
+    }
+
+    fun clearFresh() = _state.update { it.copy(fresh = emptySet()) }
+
+    /** Просмотрено или не интересно. Из ленты убираем сразу, не дожидаясь сервера. */
+    fun mark(item: FeedItem, state: String) {
+        _state.update { s -> s.copy(items = s.items.filterNot { it.videoId == item.videoId }) }
+        viewModelScope.launch {
+            try {
+                Api.feed.setState(item.videoId, StateBody(state))
+                _events.emit(Event.Marked(item, state))
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+                fetch()
+            }
+        }
+    }
+
+    /** Отмена отметки: прежнее состояние (новый или начатый) и обратно в ленту. */
+    fun undo(item: FeedItem) {
+        viewModelScope.launch {
+            try {
+                Api.feed.setState(item.videoId, StateBody(item.state))
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+                return@launch
+            }
+            fetch()
+            _events.emit(Event.Restored(item.videoId))
+        }
+    }
+
+    /** Отложить: up = null — в самый верх, иначе на up роликов вверх. */
+    fun move(item: FeedItem, up: Int? = null) {
+        viewModelScope.launch {
+            try {
+                Api.feed.move(item.videoId, MoveBody(up = up))
+                fetch()
+                _events.emit(Event.Message(if (up == null) "Отложено в самый верх" else "Поднято на $up"))
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    /** «Отметить всё старше этого» — всё, что в ленте ниже ролика. */
+    fun markOlder(item: FeedItem) {
+        viewModelScope.launch {
+            try {
+                val marked = Api.feed.markOlder(MarkOlderBody(item.videoId)).marked
+                fetch()
+                _events.emit(Event.Message("Отмечено просмотренными: $marked"))
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+}

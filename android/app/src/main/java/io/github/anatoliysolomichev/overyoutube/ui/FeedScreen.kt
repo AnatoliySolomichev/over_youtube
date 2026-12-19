@@ -1,0 +1,465 @@
+package io.github.anatoliysolomichev.overyoutube.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.SwipeToDismissBoxState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import coil3.compose.AsyncImage
+import io.github.anatoliysolomichev.overyoutube.data.FeedItem
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Composable
+fun FeedScreen(vm: FeedViewModel = viewModel()) {
+    val state by vm.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val snackbar = remember { SnackbarHostState() }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var menuFor by remember { mutableStateOf<FeedItem?>(null) }
+    var confirmOlder by remember { mutableStateOf<FeedItem?>(null) }
+
+    // Свежая лента при каждом возвращении в приложение.
+    LifecycleResumeEffect(Unit) {
+        vm.load()
+        onPauseOrDispose { }
+    }
+
+    LaunchedEffect(Unit) {
+        vm.events.collect { event ->
+            if (event is FeedViewModel.Event.Restored) {
+                // Список держит позицию, поэтому вернувшийся ролик часто встаёт за
+                // нижним краем экрана. Показываем его, если он не виден.
+                launch {
+                    delay(100) // дать списку перерисоваться
+                    val index = vm.state.value.items.asReversed().indexOfFirst { it.videoId == event.videoId }
+                    // Список перевёрнут: «первый видимый» — нижний. Всё, что до него, —
+                    // за нижним краем; он сам может выглядывать лишь краешком.
+                    val first = listState.firstVisibleItemIndex
+                    val hidden = index < first || (index == first && listState.firstVisibleItemScrollOffset > 0)
+                    if (index >= 0 && hidden) listState.animateScrollToItem(index)
+                }
+                return@collect
+            }
+            // Новое сообщение сменяет прежнее, а не ждёт в очереди.
+            snackbar.currentSnackbarData?.dismiss()
+            launch {
+                when (event) {
+                    is FeedViewModel.Event.Marked -> {
+                        // 10 секунд: четырёх не хватает, если смахиваешь несколько подряд.
+                        val result = snackbar.showSnackbar(
+                            message = if (event.state == "watched") "Просмотрено" else "Не интересно",
+                            actionLabel = "Отменить",
+                            duration = SnackbarDuration.Long,
+                        )
+                        if (result == SnackbarResult.ActionPerformed) vm.undo(event.item)
+                    }
+                    is FeedViewModel.Event.Message -> snackbar.showSnackbar(event.text)
+                    is FeedViewModel.Event.Restored -> Unit
+                }
+            }
+        }
+    }
+
+    // Смотрится снизу вверх: внизу экрана — самый старый непросмотренный. reverseLayout
+    // прижимает список к низу, поэтому новое, приходящее сверху, ничего не сдвигает.
+    val bottomUp = remember(state.items) { state.items.asReversed() }
+
+    // Новые ролики, попавшие на экран, считаются увиденными — плашка «↑ N новых» тает.
+    LaunchedEffect(listState, state.fresh.isNotEmpty()) {
+        if (state.fresh.isEmpty()) return@LaunchedEffect
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.map { it.key } }
+            .collect { keys -> keys.forEach { key -> (key as? String)?.let(vm::seen) } }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("Лента")
+                        val subtitle = state.error ?: if (state.loading) "" else
+                            "непросмотренных: ${state.items.size}"
+                        Text(
+                            subtitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (state.error != null) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.load(pulled = true) }) {
+                        Icon(Icons.Refresh, contentDescription = "Обновить")
+                    }
+                },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+    ) { padding ->
+        PullToRefreshBox(
+            isRefreshing = state.refreshing,
+            onRefresh = { vm.load(pulled = true) },
+            modifier = Modifier.padding(padding).fillMaxSize(),
+        ) {
+            when {
+                state.loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                state.items.isEmpty() -> EmptyFeed(state.error)
+                else -> LazyColumn(
+                    state = listState,
+                    reverseLayout = true,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                ) {
+                    items(bottomUp, key = { it.videoId }) { item ->
+                        SwipeToMark(
+                            onMark = { vm.mark(item, it) },
+                            modifier = Modifier.animateItem(),
+                        ) {
+                            VideoRow(
+                                item = item,
+                                fresh = item.videoId in state.fresh,
+                                onClick = { openInYouTube(context, item) },
+                                onLongClick = { menuFor = item },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (state.fresh.isNotEmpty()) {
+                FreshPill(
+                    count = state.fresh.size,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+                ) {
+                    val target = bottomUp.indexOfFirst { it.videoId in state.fresh }
+                    if (target >= 0) scope.launch { listState.animateScrollToItem(target) }
+                    vm.clearFresh()
+                }
+            }
+        }
+    }
+
+    menuFor?.let { item ->
+        ItemMenu(
+            item = item,
+            onDismiss = { menuFor = null },
+            onOpen = { openInYouTube(context, item) },
+            onMark = { vm.mark(item, it) },
+            onMove = { vm.move(item, it) },
+            onMarkOlder = { confirmOlder = item },
+            onShare = { shareVideo(context, item) },
+        )
+    }
+
+    confirmOlder?.let { item ->
+        // В ленте снизу вверх всё, что ниже ролика, — это элементы до него.
+        val below = bottomUp.indexOfFirst { it.videoId == item.videoId }.coerceAtLeast(0)
+        AlertDialog(
+            onDismissRequest = { confirmOlder = null },
+            title = { Text("Отметить просмотренным всё ниже?") },
+            text = { Text("Роликов ниже этого: $below. Разом отменить это не получится.") },
+            confirmButton = {
+                TextButton(onClick = { vm.markOlder(item); confirmOlder = null }) { Text("Отметить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmOlder = null }) { Text("Не надо") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun EmptyFeed(error: String?) {
+    // Прокручиваемый, иначе «потянуть, чтобы обновить» на пустом экране не сработает.
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = error?.let { "$it\n\nПотяни вниз, чтобы повторить." }
+                ?: "В ленте пусто.\n\nПодписки появятся после импорта из Google Takeout. " +
+                "А любой ролик можно добавить из YouTube: «Поделиться» → over_youtube.",
+            style = MaterialTheme.typography.bodyLarge,
+            textAlign = TextAlign.Center,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun SwipeToMark(
+    onMark: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    // remember, а не rememberSwipeToDismissBoxState: тот сохраняет состояние по ключу
+    // строки, и ролик, вернувшийся в ленту по «Отменить», приезжал уже смахнутым — и
+    // тут же отмечался заново. Порог — 40% ширины, чтобы не смахнуть, листая.
+    val state = remember {
+        SwipeToDismissBoxState(SwipeToDismissBoxValue.Settled, positionalThreshold = { it * 0.4f })
+    }
+    SwipeToDismissBox(
+        state = state,
+        modifier = modifier,
+        backgroundContent = {
+            when (state.dismissDirection) {
+                SwipeToDismissBoxValue.StartToEnd ->
+                    SwipeHint(Color(0xFF2E7D32), Icons.Check, "Просмотрено", Alignment.CenterStart)
+                SwipeToDismissBoxValue.EndToStart ->
+                    SwipeHint(Color(0xFF5F6368), Icons.Close, "Не интересно", Alignment.CenterEnd)
+                SwipeToDismissBoxValue.Settled -> Unit
+            }
+        },
+        onDismiss = { value ->
+            when (value) {
+                SwipeToDismissBoxValue.StartToEnd -> onMark("watched")
+                SwipeToDismissBoxValue.EndToStart -> onMark("dismissed")
+                SwipeToDismissBoxValue.Settled -> Unit
+            }
+        },
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun SwipeHint(color: Color, icon: ImageVector, label: String, alignment: Alignment) {
+    Box(
+        Modifier.fillMaxSize().background(color).padding(horizontal = 24.dp),
+        contentAlignment = alignment,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, contentDescription = null, tint = Color.White)
+            Spacer(Modifier.width(8.dp))
+            Text(label, color = Color.White, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
+private fun VideoRow(
+    item: FeedItem,
+    fresh: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    // Непрозрачный фон: под строкой лежит подсказка свайпа.
+    Surface(color = MaterialTheme.colorScheme.surface) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Box(
+                Modifier
+                    .width(160.dp)
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+            ) {
+                AsyncImage(
+                    model = item.thumbnail.ifEmpty { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" },
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (item.isShort) Tag("Shorts", Modifier.align(Alignment.TopStart).padding(4.dp))
+                if (item.state == "started" && item.position > 0) {
+                    Tag("▶ ${clock(item.position)}", Modifier.align(Alignment.BottomEnd).padding(4.dp))
+                    val duration = item.duration
+                    if (duration != null && duration > 0) {
+                        LinearProgressIndicator(
+                            progress = { (item.position / duration).toFloat().coerceIn(0f, 1f) },
+                            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    item.title?.ifBlank { null } ?: "Ролик ${item.videoId}",
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    item.channelTitle.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (fresh) {
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary))
+                        Spacer(Modifier.width(5.dp))
+                    }
+                    Text(
+                        relativeTime(item.publishedAt),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Tag(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text,
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(4.dp))
+            .padding(horizontal = 5.dp, vertical = 1.dp),
+        color = Color.White,
+        style = MaterialTheme.typography.labelSmall,
+    )
+}
+
+@Composable
+private fun FreshPill(count: Int, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val word = if (count % 10 == 1 && count % 100 != 11) "новый" else "новых"
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.primary,
+        shadowElevation = 4.dp,
+        modifier = modifier,
+    ) {
+        Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.ArrowUp, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("$count $word", color = MaterialTheme.colorScheme.onPrimary, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
+private fun ItemMenu(
+    item: FeedItem,
+    onDismiss: () -> Unit,
+    onOpen: () -> Unit,
+    onMark: (String) -> Unit,
+    onMove: (Int?) -> Unit,
+    onMarkOlder: () -> Unit,
+    onShare: () -> Unit,
+) {
+    // Любой пункт закрывает меню.
+    fun then(action: () -> Unit): () -> Unit = { onDismiss(); action() }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(Modifier.padding(bottom = 16.dp)) {
+            Text(
+                item.title.orEmpty(),
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+            )
+            MenuEntry(Icons.Play, "Открыть в YouTube", then(onOpen))
+            MenuEntry(Icons.ArrowUp, "Отложить в самый верх", then { onMove(null) })
+            Row(
+                Modifier.fillMaxWidth().padding(start = 64.dp, end = 16.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("на", style = MaterialTheme.typography.bodyLarge)
+                for (n in listOf(3, 5, 10, 20)) {
+                    OutlinedButton(
+                        onClick = then { onMove(n) },
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                    ) { Text("$n") }
+                }
+            }
+            MenuEntry(Icons.Check, "Просмотрено", then { onMark("watched") })
+            MenuEntry(Icons.Close, "Не интересно", then { onMark("dismissed") })
+            MenuEntry(Icons.Check, "Отметить просмотренным всё ниже", then(onMarkOlder))
+            MenuEntry(Icons.Share, "Поделиться", then(onShare))
+        }
+    }
+}
+
+@Composable
+private fun MenuEntry(icon: ImageVector, text: String, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 24.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(16.dp))
+        Text(text, style = MaterialTheme.typography.bodyLarge)
+    }
+}

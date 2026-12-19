@@ -9,8 +9,8 @@ config.toml
 *.session-journal
 
 # Локальные данные.
-data/
-archive/
+/data/
+/archive/
 *.db
 *.db-wal
 *.db-shm

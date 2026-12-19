@@ -1,0 +1,38 @@
+package io.github.anatoliysolomichev.overyoutube.ui
+
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+private val RU = Locale.forLanguageTag("ru")
+private val DAY_MONTH = DateTimeFormatter.ofPattern("d MMM", RU)
+private val DAY_MONTH_YEAR = DateTimeFormatter.ofPattern("d MMM yyyy", RU)
+
+/** «5 мин назад», «3 ч назад», «вчера», «4 дн. назад», «12 дек.». */
+fun relativeTime(epochSeconds: Double?, nowMillis: Long = System.currentTimeMillis()): String {
+    if (epochSeconds == null || epochSeconds <= 0) return ""
+    val seconds = nowMillis / 1000 - epochSeconds.toLong()
+    return when {
+        seconds < 60 -> "только что"
+        seconds < 3600 -> "${seconds / 60} мин назад"
+        seconds < 86_400 -> "${seconds / 3600} ч назад"
+        seconds < 2 * 86_400 -> "вчера"
+        seconds < 7 * 86_400 -> "${seconds / 86_400} дн. назад"
+        else -> {
+            val zone = ZoneId.systemDefault()
+            val date = Instant.ofEpochSecond(epochSeconds.toLong()).atZone(zone)
+            val thisYear = Instant.ofEpochMilli(nowMillis).atZone(zone).year
+            date.format(if (date.year == thisYear) DAY_MONTH else DAY_MONTH_YEAR)
+        }
+    }
+}
+
+/** 75 → «1:15», 3725 → «1:02:05». */
+fun clock(totalSeconds: Double): String {
+    val s = totalSeconds.toLong().coerceAtLeast(0)
+    val h = s / 3600
+    val m = s % 3600 / 60
+    val sec = s % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
+}

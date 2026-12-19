@@ -1,0 +1,57 @@
+package io.github.anatoliysolomichev.overyoutube.ui
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathBuilder
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.unit.dp
+
+/**
+ * Несколько простых иконок линиями. Библиотека material-icons весит мегабайты ради
+ * пяти значков, а цвет всё равно задаёт tint у Icon.
+ */
+object Icons {
+    private fun icon(name: String, block: PathBuilder.() -> Unit): ImageVector =
+        ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+                pathBuilder = block,
+            )
+        }.build()
+
+    val Check = icon("check") {
+        moveTo(4.5f, 12.5f); lineTo(9.5f, 17.5f); lineTo(19.5f, 6.5f)
+    }
+
+    val Close = icon("close") {
+        moveTo(6f, 6f); lineTo(18f, 18f)
+        moveTo(18f, 6f); lineTo(6f, 18f)
+    }
+
+    val ArrowUp = icon("arrow-up") {
+        moveTo(12f, 19f); lineTo(12f, 5f)
+        moveTo(5.5f, 11.5f); lineTo(12f, 5f); lineTo(18.5f, 11.5f)
+    }
+
+    val Refresh = icon("refresh") {
+        moveTo(19.5f, 12f)
+        arcToRelative(7.5f, 7.5f, 0f, true, true, -2.2f, -5.3f)
+        moveTo(19.5f, 4f); lineTo(19.5f, 8.5f); lineTo(15f, 8.5f)
+    }
+
+    val Play = icon("play") {
+        moveTo(8f, 5.5f); lineTo(18.5f, 12f); lineTo(8f, 18.5f); close()
+    }
+
+    val Share = icon("share") {
+        moveTo(12f, 15f); lineTo(12f, 4f)
+        moveTo(8f, 8f); lineTo(12f, 4f); lineTo(16f, 8f)
+        moveTo(5f, 13f); lineTo(5f, 19f); lineTo(19f, 19f); lineTo(19f, 13f)
+    }
+}
