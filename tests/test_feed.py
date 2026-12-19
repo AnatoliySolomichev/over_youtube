@@ -152,6 +152,11 @@ class FeedTest(unittest.TestCase):
         self.feed.add_video(vid(1))                  # пересмотреть
         self.assertEqual(self.order()[0], vid(1))
         self.assertEqual(self.feed.get(vid(1))["state"], "new")
+        # Повторное добавление дописывает название, если его не было, но не затирает.
+        self.feed.add_video(vid(8))
+        self.feed.add_video(vid(8), title="Узнали позже", channel_title="Канал")
+        self.feed.add_video(vid(8), title="Другое")
+        self.assertEqual(self.feed.get(vid(8))["title"], "Узнали позже")
         for bad in ("не id", vid(1) + "\n", "VIDEO00000Ж"):
             with self.assertRaises(ValueError):
                 self.feed.add_video(bad)

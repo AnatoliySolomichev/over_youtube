@@ -273,13 +273,15 @@ class Feed:
                 UPDATE feed SET
                     sort_at = ?,
                     source = 'manual',
+                    title = COALESCE(NULLIF(title, ''), ?),
+                    channel_title = COALESCE(NULLIF(channel_title, ''), ?),
                     state_at = CASE WHEN state IN {_ACTIVE}
                                     THEN state_at ELSE ? END,
                     state = CASE WHEN state IN {_ACTIVE}
                                  THEN state ELSE 'new' END
                 WHERE video_id = ?
                 """,
-                (top, now, video_id),
+                (top, title, channel_title, now, video_id),
             )
         else:
             self.conn.execute(

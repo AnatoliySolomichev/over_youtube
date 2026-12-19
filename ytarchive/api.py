@@ -70,12 +70,19 @@ async def _body(request: web.Request) -> dict:
     return data
 
 
+Lookup = Callable[[str], Awaitable["tuple[str, str] | None"]]
+
+
 class AppApi:
     def __init__(self, feed: Feed, tokens: Iterable[str],
-                 refresher: Refresher | None = None):
+                 refresher: Refresher | None = None,
+                 lookup: Lookup | None = None):
+        """lookup(video_id) → (название, канал) — для роликов, добавленных
+        по ссылке без названия (в hub это rss.lookup_video)."""
         self.feed = feed
         self._tokens = [t.encode() for t in tokens if t]
         self.refresher = refresher
+        self.lookup = lookup
 
     def routes(self) -> list[web.RouteDef]:
         g = self._guarded
@@ -132,11 +139,18 @@ class AppApi:
             links.video_id(str(body.get("url") or "")) or ""
         )
         published = body.get("published_at")
+        title = str(body.get("title") or "")
+        channel_title = str(body.get("channel_title") or "")
+        # «Поделиться» из YouTube присылает только ссылку — название узнаём сами.
+        if not title and self.lookup and links.is_video_id(video_id):
+            found = await self.lookup(video_id)
+            if found:
+                title, channel_title = found[0], channel_title or found[1]
         item = self.feed.add_video(
             video_id,
-            title=str(body.get("title") or ""),
+            title=title,
             channel_id=str(body.get("channel_id") or ""),
-            channel_title=str(body.get("channel_title") or ""),
+            channel_title=channel_title,
             published_at=(None if published is None
                           else _number(published, "published_at")),
             duration=_optional_int(body.get("duration"), "duration"),

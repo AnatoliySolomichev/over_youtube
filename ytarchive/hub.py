@@ -20,7 +20,7 @@ from aiohttp import web
 
 from . import api as apimod
 from . import bot as botmod
-from . import links, storage, tags as tagmod, ytdlp
+from . import links, rss, storage, tags as tagmod, ytdlp
 from .config import Config
 from .db import Database
 from .feed import Feed, Refresher
@@ -200,7 +200,7 @@ class Hub:
         ])
         app.add_routes(apimod.AppApi(
             self.feed, [self.cfg.hub.token, self.cfg.hub.app_token],
-            self.refresher,
+            self.refresher, lookup=rss.lookup_video,
         ).routes())
         return app
 

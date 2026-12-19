@@ -16,6 +16,8 @@ from datetime import datetime
 import aiohttp
 
 FEED_URL = "https://www.youtube.com/feeds/videos.xml?channel_id={}"
+OEMBED_URL = ("https://www.youtube.com/oembed?format=json"
+              "&url=https://www.youtube.com/watch?v={}")
 
 _NS = {
     "atom": "http://www.w3.org/2005/Atom",
@@ -97,3 +99,22 @@ async def fetch(session: aiohttp.ClientSession, channel_id: str) -> ChannelFeed:
         return parse(body)
     except ET.ParseError as exc:
         raise FeedError(f"не разобрать XML: {exc}") from exc
+
+
+async def lookup_video(video_id: str) -> tuple[str, str] | None:
+    """Название ролика и имя канала через oEmbed — для добавленных вручную:
+    их нет в RSS подписок. oEmbed, как и RSS, отвечает серверу в дата-центре.
+    None — не вышло: ролик скрыт, удалён или YouTube не ответил.
+    """
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(OEMBED_URL.format(video_id)) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json(content_type=None)
+    except (aiohttp.ClientError, TimeoutError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return str(data.get("title") or ""), str(data.get("author_name") or "")

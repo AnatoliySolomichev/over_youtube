@@ -20,9 +20,16 @@ class ApiTest(AioHTTPTestCase):
     async def get_application(self):
         self.conn = sqlite3.connect(":memory:")
         self.feed = Feed(self.conn)
+        self.looked_up = []
         app = web.Application()
-        app.add_routes(AppApi(self.feed, ["pc-token", "phone-token", ""]).routes())
+        app.add_routes(AppApi(self.feed, ["pc-token", "phone-token", ""],
+                              lookup=self.fake_lookup).routes())
         return app
+
+    async def fake_lookup(self, video_id):
+        """Вместо oEmbed: известен только ролик 8."""
+        self.looked_up.append(video_id)
+        return ("Найденное название", "Найденный канал") if video_id == vid(8) else None
 
     async def asyncTearDown(self):
         await super().asyncTearDown()
@@ -89,6 +96,20 @@ class ApiTest(AioHTTPTestCase):
         item = await resp.json()
         self.assertEqual((item["video_id"], item["source"]), (vid(7), "manual"))
         self.assertEqual(await self.feed_ids(), [vid(7)])
+        self.assertEqual(self.looked_up, [])     # название пришло — не спрашиваем
+
+    async def test_add_video_looks_up_title(self):
+        resp = await self.client.post("/api/feed", headers=AUTH,
+                                      json={"url": f"https://youtu.be/{vid(8)}?si=x"})
+        item = await resp.json()
+        self.assertEqual((item["title"], item["channel_title"]),
+                         ("Найденное название", "Найденный канал"))
+        # Не нашлось — ролик всё равно в ленте, просто без названия.
+        resp = await self.client.post("/api/feed", headers=AUTH,
+                                      json={"url": f"https://youtu.be/{vid(9)}"})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual((await resp.json())["title"], "")
+        self.assertEqual(self.looked_up, [vid(8), vid(9)])
 
     async def test_channels(self):
         resp = await self.client.post("/api/channels", headers=AUTH, json={
