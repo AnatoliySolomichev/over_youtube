@@ -30,8 +30,10 @@ _HTML_BLOCK = 'class="outer-cell'
 _WATCH_HREF_RE = re.compile(
     r'href="(https?://(?:www\.|m\.)?youtube\.com/watch\?v=[^"]+)"'
 )
-# Просмотренная реклама тоже попадает в историю — с такой пометкой.
-_AD_MARKERS = ("Google Ads", "Google Реклам")
+# Просмотренная реклама тоже попадает в историю — с пометкой «From Google
+# Ads», по-русски «Из рекламы Google». В русской выгрузке её много: 15 тысяч
+# из 100 в истории просмотров и все «просмотры» в истории поиска.
+_AD_MARKERS = ("Google Ads", "рекламы Google", "Google Реклам")
 
 
 @dataclass
@@ -76,10 +78,15 @@ def parse_subscriptions_csv(text: str) -> dict[str, str]:
 
 
 def _is_ad(details: object) -> bool:
+    """В JSON пометка лежит в details отдельным полем, поэтому здесь можно
+    искать шире, без учёта регистра и порядка слов."""
     if not isinstance(details, list):
         return False
     return any(
-        isinstance(d, dict) and any(m in str(d.get("name", "")) for m in _AD_MARKERS)
+        isinstance(d, dict) and (
+            "google ads" in str(d.get("name", "")).lower()
+            or "реклам" in str(d.get("name", "")).lower()
+        )
         for d in details
     )
 

@@ -27,7 +27,8 @@ COMMENTS = (
 )
 
 
-def history_event(video_id: str | None, time: str, *, ad: bool = False) -> dict:
+def history_event(video_id: str | None, time: str, *, ad: bool = False,
+                  ad_text: str = "From Google Ads") -> dict:
     event = {
         "header": "YouTube",
         "title": "Watched something",
@@ -40,7 +41,7 @@ def history_event(video_id: str | None, time: str, *, ad: bool = False) -> dict:
         event["subtitles"] = [{"name": "Канал",
                                "url": f"https://www.youtube.com/channel/{CH1}"}]
     if ad:
-        event["details"] = [{"name": "From Google Ads"}]
+        event["details"] = [{"name": ad_text}]
     return event
 
 
@@ -49,6 +50,9 @@ HISTORY_JSON = json.dumps([
     history_event("AAAAAAAAAA1", "2025-02-01T10:00:00Z"),   # пересмотр
     history_event("AAAAAAAAAA2", "2023-01-01T00:00:00Z"),
     history_event("AAAAAAAAAA3", "2024-01-01T00:00:00Z", ad=True),
+    # Так помечена реклама в русской выгрузке.
+    history_event("AAAAAAAAAA6", "2024-01-01T00:00:00Z", ad=True,
+                  ad_text="Из рекламы Google"),
     history_event(None, "2024-01-01T00:00:00Z"),            # удалённый ролик
 ], ensure_ascii=False)
 
@@ -60,6 +64,10 @@ HISTORY_HTML = """<html><body><div class="mdl-grid">
 <div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid">
 <div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Watched&nbsp;<a href="https://www.youtube.com/watch?v=AAAAAAAAAA5">Реклама</a><br></div>
 <div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Details:</b><br>&emsp;From Google Ads<br></div>
+</div></div>
+<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid">
+<div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Просмотрено видео&nbsp;<a href="https://www.youtube.com/watch?v=AAAAAAAAAA7">Реклама</a><br></div>
+<div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Подробности:</b><br>&emsp;Из рекламы Google<br></div>
 </div></div>
 </div></body></html>"""
 

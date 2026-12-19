@@ -2,7 +2,7 @@ import sqlite3
 import time
 import unittest
 
-from ytarchive.feed import Feed, NotFound
+from ytarchive.feed import Feed, NotFound, activity_factor
 from ytarchive.rss import Entry
 
 CH = "UC" + "a" * 22
@@ -180,23 +180,45 @@ class FeedTest(unittest.TestCase):
 
     def test_due_channels_backoff(self):
         self.feed.subscribe(CH2)
-        self.assertEqual(set(self.feed.due_channels(1800)), {CH, CH2})
+        self.assertEqual(set(self.feed.due_channels(300)), {CH, CH2})
 
+        # Оба канала живые: последний ролик вышел только что.
+        now = time.time()
+        self.feed.add_entries([entry(1, now - 60), entry(2, now - 60, channel=CH2)])
         self.feed.record_check(CH, title="Новое имя")
         self.feed.record_check(CH2, error="HTTP 404")
         now = time.time()
-        self.assertEqual(self.feed.due_channels(1800, now=now), [])
+        self.assertEqual(self.feed.due_channels(300, now=now), [])
         # Удачный ждёт интервал, неудачный — вдвое дольше.
-        self.assertEqual(self.feed.due_channels(1800, now=now + 1900), [CH])
-        self.assertEqual(set(self.feed.due_channels(1800, now=now + 3700)),
+        self.assertEqual(self.feed.due_channels(300, now=now + 310), [CH])
+        self.assertEqual(set(self.feed.due_channels(300, now=now + 610)),
                          {CH, CH2})
-        self.assertEqual(set(self.feed.due_channels(1800, force=True, now=now)),
+        self.assertEqual(set(self.feed.due_channels(300, force=True, now=now)),
                          {CH, CH2})
 
         channels = {c["channel_id"]: c for c in self.feed.channels()}
         self.assertEqual(channels[CH]["title"], "Новое имя")
         self.assertEqual((channels[CH2]["error"], channels[CH2]["fail_count"]),
                          ("HTTP 404", 1))
+
+    def test_quiet_channels_checked_less_often(self):
+        now = time.time()
+        day = 86400
+        self.assertEqual(activity_factor(now - 2 * day, now), 1)
+        self.assertEqual(activity_factor(now - 20 * day, now), 3)
+        self.assertEqual(activity_factor(now - 200 * day, now), 12)
+        self.assertEqual(activity_factor(now - 900 * day, now), 36)
+        self.assertEqual(activity_factor(None, now), 36)
+
+        # Канал, молчащий полгода, при интервале 5 минут ждёт час.
+        self.feed.add_entries([entry(1, now - 200 * day)])
+        self.feed.record_check(CH)
+        checked = time.time()
+        self.assertEqual(self.feed.due_channels(300, now=checked + 1800), [])
+        self.assertEqual(self.feed.due_channels(300, now=checked + 3610), [CH])
+        # Добавленный вручную ролик не делает канал «живым».
+        self.feed.add_video(vid(5), channel_id=CH, published_at=now)
+        self.assertEqual(self.feed.due_channels(300, now=checked + 1800), [])
 
 
 if __name__ == "__main__":

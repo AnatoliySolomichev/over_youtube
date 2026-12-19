@@ -70,6 +70,21 @@ _ACTIVE = "('new', 'started')"
 # Во сколько раз максимум растёт пауза перед повтором для канала с ошибками.
 _MAX_BACKOFF = 16
 
+# Как часто проверять канал — по тому, сколько дней назад вышел его последний
+# ролик: (не старше, во сколько раз реже базового интервала). Живые каналы
+# проверяются каждые refresh_minutes, заброшенные — в разы реже: 464 подписки
+# раз в 5 минут — это запрос в секунду без перерыва, и YouTube может начать
+# отбивать сервер.
+_ACTIVITY = ((7, 1), (30, 3), (365, 12))
+_DORMANT = 36   # больше года тишины или роликов нет вовсе
+
+
+def activity_factor(newest: float | None, now: float) -> int:
+    if not newest:
+        return _DORMANT
+    days = (now - newest) / 86400
+    return next((factor for limit, factor in _ACTIVITY if days <= limit), _DORMANT)
+
 
 class NotFound(LookupError):
     """Нет такого ролика в ленте или такой подписки."""
@@ -150,15 +165,19 @@ class Feed:
                      now: float | None = None) -> list[str]:
         """Каналы, которые пора проверить; первыми — ни разу не проверенные.
 
-        После ошибки канал ждёт дольше: пауза удваивается с каждой неудачей
-        подряд, пока не вырастет в 16 раз. 404 от RSS в 2026 году бывает и
-        у живых каналов, поэтому совсем канал не бросаем.
+        Интервал растёт для каналов, которые давно ничего не выпускали
+        (activity_factor). После ошибки канал ждёт ещё дольше: пауза
+        удваивается с каждой неудачей подряд, пока не вырастет в 16 раз.
+        404 от RSS бывает и у живых каналов, поэтому совсем канал не бросаем.
         """
         now = time.time() if now is None else now
         rows = self.conn.execute(
-            "SELECT channel_id, checked_at, fail_count FROM channels "
-            "WHERE subscribed_at IS NOT NULL "
-            "ORDER BY checked_at IS NOT NULL, checked_at"
+            "SELECT c.channel_id, c.checked_at, c.fail_count, "
+            "  (SELECT MAX(f.published_at) FROM feed f "
+            "   WHERE f.channel_id = c.channel_id AND f.source = 'rss') AS newest "
+            "FROM channels c "
+            "WHERE c.subscribed_at IS NOT NULL "
+            "ORDER BY c.checked_at IS NOT NULL, c.checked_at"
         ).fetchall()
         due = []
         for row in rows:
@@ -166,7 +185,8 @@ class Feed:
                 due.append(row["channel_id"])
                 continue
             backoff = min(2 ** min(row["fail_count"], 8), _MAX_BACKOFF)
-            if row["checked_at"] + interval * backoff <= now:
+            factor = activity_factor(row["newest"], now)
+            if row["checked_at"] + interval * factor * backoff <= now:
                 due.append(row["channel_id"])
         return due
 
@@ -224,10 +244,11 @@ class Feed:
                 self.conn.execute(
                     "UPDATE feed SET title = COALESCE(NULLIF(?, ''), title), "
                     "channel_title = COALESCE(NULLIF(?, ''), channel_title), "
-                    "channel_id = COALESCE(NULLIF(channel_id, ''), ?) "
+                    "channel_id = COALESCE(NULLIF(channel_id, ''), ?), "
+                    "is_short = MAX(is_short, ?) "
                     "WHERE video_id = ?",
                     (entry.title, entry.channel_title, entry.channel_id,
-                     entry.video_id),
+                     int(entry.is_short), entry.video_id),
                 )
                 continue
 
