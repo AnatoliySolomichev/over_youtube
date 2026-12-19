@@ -22,6 +22,8 @@ from .db import Database
 
 log = logging.getLogger(__name__)
 
+RETRY_FIRST_SECONDS = 5.0
+
 
 class Agent:
     def __init__(self, cfg: Config):
@@ -139,6 +141,10 @@ class Agent:
 
     async def run(self) -> None:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=15)
+        # Пауза перед повтором растёт от нескольких секунд до poll_seconds.
+        # При загрузке агент стартует чуть раньше SSH-туннеля, и с полной
+        # минутой ожидания первое задание зря ждало бы её целиком.
+        retry = RETRY_FIRST_SECONDS
         async with aiohttp.ClientSession(timeout=timeout) as session:
             log.info("агент запущен, сервер %s", self.base)
             while True:
@@ -147,9 +153,11 @@ class Agent:
                     data = await self._get_tasks(session)
                 except aiohttp.ClientError as exc:
                     log.warning("сервер недоступен (%s), повтор через %.0f с",
-                                exc, self.cfg.agent.poll_seconds)
-                    await asyncio.sleep(self.cfg.agent.poll_seconds)
+                                exc, retry)
+                    await asyncio.sleep(retry)
+                    retry = min(retry * 2, self.cfg.agent.poll_seconds)
                     continue
+                retry = RETRY_FIRST_SECONDS
 
                 for command in data.get("commands", []):
                     await self._run_command(command)
