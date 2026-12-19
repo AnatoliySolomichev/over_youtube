@@ -40,7 +40,7 @@ class FeedCacheConfig:
     dir: Path = Path.home() / "YouTube-лента"
     max_gb: float = 20
     profile: str = "360p"
-    pause_seconds: float = 30
+    pause_seconds: float = 180
     max_hours: float = 4
 
     @property
@@ -225,6 +225,6 @@ def _feed_cache(fc: dict, profiles: dict) -> FeedCacheConfig:
         dir=_resolve(fc.get("dir", "~/YouTube-лента")),
         max_gb=float(fc.get("max_gb", 20)),
         profile=profile,
-        pause_seconds=float(fc.get("pause_seconds", 30)),
+        pause_seconds=float(fc.get("pause_seconds", 180)),
         max_hours=float(fc.get("max_hours", 4)),
     )
