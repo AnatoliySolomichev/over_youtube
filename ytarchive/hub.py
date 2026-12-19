@@ -133,9 +133,16 @@ class Hub:
         self.db.mark(task_id, "done" if ok else "failed", payload.get("error"))
 
         row = self.db.conn.execute(
-            "SELECT message_id FROM queue WHERE id = ?", (task_id,)
+            "SELECT message_id, video_id FROM queue WHERE id = ?", (task_id,)
         ).fetchone()
         reply_to = row["message_id"] if row else None
+
+        # Ролик, отправленный в архив из ленты, теперь лежит в архиве —
+        # копия в папке ленты на ПК больше не нужна.
+        if ok and row and row["video_id"]:
+            item = self.feed.get(row["video_id"])
+            if item and item["state"] == "archived":
+                self.feed.request_cache_delete(row["video_id"])
 
         if ok:
             langs = ", ".join(payload.get("transcripts") or []) or "нет"
@@ -184,6 +191,80 @@ class Hub:
                 )
         return web.json_response({"ok": True})
 
+    # --- лента на ПК ---------------------------------------------------
+
+    async def handle_cache(self, request: web.Request) -> web.Response:
+        """Агент спрашивает, что из ленты скачать и что стереть."""
+        if denied := await self._guard(request):
+            return denied
+        limit = max(1, min(int(request.query.get("limit", 1)), 20))
+        return web.json_response({
+            "download": self.feed.cache_candidates(limit),
+            "delete": self.feed.cache_deletions(),
+        })
+
+    async def handle_cache_report(self, request: web.Request) -> web.Response:
+        """Агент отчитывается о ролике ленты или о том, что место кончилось."""
+        if denied := await self._guard(request):
+            return denied
+        payload = await request.json()
+        if payload.get("full"):
+            await self._warn_cache_full(payload)
+            return web.json_response({"ok": True})
+        try:
+            self.feed.record_cache(
+                str(payload.get("video_id") or ""),
+                str(payload.get("status") or ""),
+                size=int(payload.get("bytes") or 0),
+                path=payload.get("path"),
+                error=payload.get("error"),
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"ok": True})
+
+    async def _warn_cache_full(self, payload: dict) -> None:
+        """Раз в полдня, не чаще: лента на ПК упёрлась в потолок."""
+        last = float(self.db.get_state("cache_full_warned_at", "0") or 0)
+        if time.time() - last < 12 * 3600:
+            return
+        self.db.set_state("cache_full_warned_at", str(time.time()))
+        summary = self.feed.cache_summary()
+        await self.notifier.send(
+            f"⚠️ Лента на ПК заняла {storage.human_bytes(payload.get('used', 0))} "
+            f"из {storage.human_bytes(payload.get('limit', 0))} — новые ролики "
+            f"больше не качаются.\n"
+            f"Ждут решения: {summary['undecided']}. Открой в приложении "
+            f"«На ПК» и реши, что удалить, а что в архив."
+        )
+
+    async def archive_from_app(self, video_id: str, comment: str,
+                               profile: str | None) -> dict:
+        """«В архив» из приложения — то же, что ссылка с комментарием в
+        Telegram: заметка с тегами и задание в общую очередь."""
+        profile = profile or self.cfg.download.default_profile
+        if profile not in self.cfg.download.profiles:
+            raise ValueError(f"нет профиля {profile!r}")
+        item = self.feed.get(video_id)
+
+        text = " ".join(tagmod.strip_tags(comment).split())
+        tag_list = [
+            self.db.resolve_alias(t)
+            for t in tagmod.extract(comment, do_normalize=self.cfg.tags.normalize)
+        ]
+        if text or tag_list:
+            self.db.save_note(video_id, text=text, raw=comment, tag_list=tag_list)
+        self.db.enqueue(links.canonical(video_id), profile=profile, video_id=video_id)
+        self.feed.set_state(video_id, "archived")
+
+        head = (item or {}).get("title") or video_id
+        channel = (item or {}).get("channel_title") or ""
+        await self.notifier.send(
+            f"📥 В архив из приложения · {profile}\n\n{head}\n{channel}"
+            + (f"\n\n{comment.strip()}" if comment.strip() else "")
+        )
+        return self.feed.get(video_id)
+
     async def handle_health(self, _request: web.Request) -> web.Response:
         return web.json_response({
             "ok": True,
@@ -197,10 +278,18 @@ class Hub:
             web.get("/tasks", self.handle_tasks),
             web.post("/tasks/result", self.handle_result),
             web.post("/agent/status", self.handle_status),
+            web.get("/agent/cache", self.handle_cache),
+            web.post("/agent/cache", self.handle_cache_report),
         ])
         app.add_routes(apimod.AppApi(
             self.feed, [self.cfg.hub.token, self.cfg.hub.app_token],
-            self.refresher, lookup=rss.lookup_video,
+            self.refresher,
+            lookup=rss.lookup_video,
+            archive=self.archive_from_app,
+            meta={
+                "profiles": list(self.cfg.download.profiles),
+                "default_profile": self.cfg.download.default_profile,
+            },
         ).routes())
         return app
 

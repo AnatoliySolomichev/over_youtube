@@ -11,11 +11,15 @@
     POST   /api/feed/{id}/state          {state: new|started|watched|dismissed}
     POST   /api/feed/{id}/position       {position, duration}
     POST   /api/feed/{id}/move           {} — в самый верх, {up: N}, {above: id}
+    POST   /api/feed/{id}/archive        {comment, profile} — в архив, как из Telegram
+    POST   /api/feed/{id}/cache/delete   стереть копию с домашнего ПК
+    GET    /api/cache                    что лежит на ПК; сперва ждущее решения
     GET    /api/channels                 подписки
     POST   /api/channels                 {channel_id | url, title}
     DELETE /api/channels/{channel_id}
     POST   /api/import                   {subscriptions: [...], watched: [...]}
     POST   /api/refresh                  внеочередной обход каналов
+    GET    /api/meta                     профили качества для архива
 """
 
 from __future__ import annotations
@@ -71,18 +75,25 @@ async def _body(request: web.Request) -> dict:
 
 
 Lookup = Callable[[str], Awaitable["tuple[str, str] | None"]]
+Archive = Callable[[str, str, "str | None"], Awaitable[dict]]
 
 
 class AppApi:
     def __init__(self, feed: Feed, tokens: Iterable[str],
                  refresher: Refresher | None = None,
-                 lookup: Lookup | None = None):
+                 lookup: Lookup | None = None,
+                 archive: Archive | None = None,
+                 meta: dict | None = None):
         """lookup(video_id) → (название, канал) — для роликов, добавленных
-        по ссылке без названия (в hub это rss.lookup_video)."""
+        по ссылке без названия (в hub это rss.lookup_video).
+        archive(video_id, комментарий, профиль) — ставит ролик в очередь
+        архива, как ссылка из Telegram; meta — профили качества."""
         self.feed = feed
         self._tokens = [t.encode() for t in tokens if t]
         self.refresher = refresher
         self.lookup = lookup
+        self.archive = archive
+        self.meta = meta or {}
 
     def routes(self) -> list[web.RouteDef]:
         g = self._guarded
@@ -93,6 +104,10 @@ class AppApi:
             web.post("/api/feed/{video_id}/state", g(self.set_state)),
             web.post("/api/feed/{video_id}/position", g(self.set_position)),
             web.post("/api/feed/{video_id}/move", g(self.move)),
+            web.post("/api/feed/{video_id}/archive", g(self.to_archive)),
+            web.post("/api/feed/{video_id}/cache/delete", g(self.cache_delete)),
+            web.get("/api/cache", g(self.get_cache)),
+            web.get("/api/meta", g(self.get_meta)),
             web.get("/api/channels", g(self.get_channels)),
             web.post("/api/channels", g(self.subscribe)),
             web.delete("/api/channels/{channel_id}", g(self.unsubscribe)),
@@ -197,6 +212,38 @@ class AppApi:
             inclusive=_flag(body.get("inclusive"), False),
         )
         return web.json_response({"marked": marked})
+
+    # --- архив и лента на ПК ------------------------------------------
+
+    async def to_archive(self, request: web.Request) -> web.Response:
+        if self.archive is None:
+            return _error(503, "архив из приложения не подключён")
+        body = await _body(request)
+        video_id = request.match_info["video_id"]
+        if self.feed.get(video_id) is None:
+            raise NotFound("этого ролика нет в ленте")
+        profile = body.get("profile")
+        item = await self.archive(
+            video_id,
+            str(body.get("comment") or ""),
+            None if profile is None else str(profile),
+        )
+        return web.json_response(item)
+
+    async def cache_delete(self, request: web.Request) -> web.Response:
+        item = self.feed.request_cache_delete(request.match_info["video_id"])
+        if item is None:
+            raise NotFound("на ПК этого ролика нет")
+        return web.json_response(item)
+
+    async def get_cache(self, _request: web.Request) -> web.Response:
+        return web.json_response({
+            "items": self.feed.cached_items(),
+            **self.feed.cache_summary(),
+        })
+
+    async def get_meta(self, _request: web.Request) -> web.Response:
+        return web.json_response(self.meta)
 
     # --- подписки -----------------------------------------------------
 

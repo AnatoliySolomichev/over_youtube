@@ -28,8 +28,24 @@ class HubConfig:
 
 @dataclass(frozen=True)
 class FeedConfig:
-    refresh_minutes: float = 5
+    refresh_minutes: float = 15
     request_pause_seconds: float = 1.0
+
+
+@dataclass(frozen=True)
+class FeedCacheConfig:
+    """Лента на ПК: непросмотренное качается заранее. Нужно только агенту."""
+
+    enabled: bool = False
+    dir: Path = Path.home() / "YouTube-лента"
+    max_gb: float = 20
+    profile: str = "360p"
+    pause_seconds: float = 30
+    max_hours: float = 4
+
+    @property
+    def max_bytes(self) -> int:
+        return int(self.max_gb * 1024**3)
 
 
 @dataclass(frozen=True)
@@ -92,6 +108,7 @@ class Config:
     tags: TagsConfig
     path: Path
     feed: FeedConfig = field(default_factory=FeedConfig)
+    feed_cache: FeedCacheConfig = field(default_factory=FeedCacheConfig)
 
     @property
     def db_path(self) -> Path:
@@ -126,6 +143,7 @@ def load(path: Path | str | None = None) -> Config:
     tl = raw.get("tools", {})
     tg_tags = raw.get("tags", {})
     fd = raw.get("feed", {})
+    fc = raw.get("feed_cache", {})
 
     role = str(raw.get("role", "hub")).lower()
     if role not in {"hub", "agent"}:
@@ -188,7 +206,25 @@ def load(path: Path | str | None = None) -> Config:
         ),
         path=path,
         feed=FeedConfig(
-            refresh_minutes=float(fd.get("refresh_minutes", 5)),
+            refresh_minutes=float(fd.get("refresh_minutes", 15)),
             request_pause_seconds=float(fd.get("request_pause_seconds", 1.0)),
         ),
+        feed_cache=_feed_cache(fc, profiles),
+    )
+
+
+def _feed_cache(fc: dict, profiles: dict) -> FeedCacheConfig:
+    profile = fc.get("profile", "360p")
+    if profiles and profile not in profiles:
+        raise ValueError(
+            f"[feed_cache].profile={profile!r} нет среди профилей: "
+            f"{', '.join(sorted(profiles))}"
+        )
+    return FeedCacheConfig(
+        enabled=bool(fc.get("enabled", False)),
+        dir=_resolve(fc.get("dir", "~/YouTube-лента")),
+        max_gb=float(fc.get("max_gb", 20)),
+        profile=profile,
+        pause_seconds=float(fc.get("pause_seconds", 30)),
+        max_hours=float(fc.get("max_hours", 4)),
     )

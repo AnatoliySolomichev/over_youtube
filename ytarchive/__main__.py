@@ -122,6 +122,16 @@ def cmd_doctor(cfg, _args) -> int:
         connected = backupmod.archive_available(cfg)
         print(f"  {'✓' if connected else '·'} внешний диск {cfg.storage.archive}"
               f" — {'подключён' if connected else 'не подключён (это нормально)'}")
+        fc = cfg.feed_cache
+        if fc.enabled:
+            from . import pccache
+
+            room, used, _free = pccache.room(cfg)
+            print(f"  {'✓' if room else '!'} лента на ПК {fc.dir} — занято "
+                  f"{storage.human_bytes(used)} из {fc.max_gb:g} ГБ"
+                  + ("" if room else " (места нет — скачивание стоит)"))
+        else:
+            print("  · лента на ПК выключена ([feed_cache].enabled)")
 
     print("\nСвязь:")
     if is_hub:

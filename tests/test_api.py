@@ -22,9 +22,17 @@ class ApiTest(AioHTTPTestCase):
         self.feed = Feed(self.conn)
         self.looked_up = []
         app = web.Application()
+        self.archived = []
         app.add_routes(AppApi(self.feed, ["pc-token", "phone-token", ""],
-                              lookup=self.fake_lookup).routes())
+                              lookup=self.fake_lookup, archive=self.fake_archive,
+                              meta={"profiles": ["360p", "audio"],
+                                    "default_profile": "360p"}).routes())
         return app
+
+    async def fake_archive(self, video_id, comment, profile):
+        """Вместо очереди архива hub: запоминаем и уводим из ленты."""
+        self.archived.append((video_id, comment, profile))
+        return self.feed.set_state(video_id, "archived")
 
     async def fake_lookup(self, video_id):
         """Вместо oEmbed: известен только ролик 8."""
@@ -146,6 +154,38 @@ class ApiTest(AioHTTPTestCase):
         resp = await self.client.post(f"/api/feed/{vid(1)}/state", headers=AUTH,
                                       data="{broken", )
         self.assertEqual(resp.status, 400)
+
+    async def test_pc_cache_and_archive(self):
+        self.feed.subscribe(CH)
+        self.fill(1, 2)
+        self.feed.record_cache(vid(1), "cached", size=5000, path="Канал/1.mp4")
+
+        resp = await self.client.get("/api/feed", headers=AUTH)
+        caches = {i["video_id"]: i["cache"] for i in (await resp.json())["items"]}
+        self.assertEqual(caches, {vid(1): "cached", vid(2): None})
+
+        resp = await self.client.post(f"/api/feed/{vid(1)}/state", headers=AUTH,
+                                      json={"state": "watched"})
+        resp = await self.client.get("/api/cache", headers=AUTH)
+        data = await resp.json()
+        self.assertEqual((data["count"], data["bytes"], data["undecided"]), (1, 5000, 1))
+        self.assertEqual(data["items"][0]["video_id"], vid(1))
+
+        resp = await self.client.post(f"/api/feed/{vid(2)}/cache/delete", headers=AUTH)
+        self.assertEqual(resp.status, 404)              # его на ПК нет
+        resp = await self.client.post(f"/api/feed/{vid(1)}/cache/delete", headers=AUTH)
+        self.assertEqual((await resp.json())["cache"], "delete")
+
+        resp = await self.client.post(f"/api/feed/{vid(2)}/archive", headers=AUTH,
+                                      json={"comment": "хорошо #история", "profile": "audio"})
+        self.assertEqual((await resp.json())["state"], "archived")
+        self.assertEqual(self.archived, [(vid(2), "хорошо #история", "audio")])
+        self.assertEqual(await self.feed_ids(), [])
+        resp = await self.client.post(f"/api/feed/{vid(9)}/archive", headers=AUTH, json={})
+        self.assertEqual(resp.status, 404)
+
+        resp = await self.client.get("/api/meta", headers=AUTH)
+        self.assertEqual((await resp.json())["default_profile"], "360p")
 
     async def test_refresh_without_refresher(self):
         resp = await self.client.post("/api/refresh", headers=AUTH)

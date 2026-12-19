@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS feed (
     source        TEXT NOT NULL DEFAULT 'rss',   -- rss | manual
     added_at      REAL NOT NULL,                 -- когда появился у нас
     sort_at       REAL NOT NULL,                 -- место в ленте
-    state         TEXT NOT NULL DEFAULT 'new',   -- new | started | watched | dismissed
+    state         TEXT NOT NULL DEFAULT 'new',
+                  -- new | started | watched | dismissed | archived
     position      REAL NOT NULL DEFAULT 0,       -- секунда, где остановился
     duration      INTEGER,
     state_at      REAL
@@ -61,9 +62,29 @@ CREATE TABLE IF NOT EXISTS watch_history (
     watched_at    REAL,
     source        TEXT             -- takeout | app
 );
+
+-- Ролики ленты, скачанные на домашний ПК. Сами не удаляются: файл лежит,
+-- пока в приложении не решишь — удалить или в архив.
+CREATE TABLE IF NOT EXISTS pc_cache (
+    video_id      TEXT PRIMARY KEY,
+    status        TEXT NOT NULL,
+                  -- cached | later | failed | skipped | delete | deleted
+    bytes         INTEGER NOT NULL DEFAULT 0,
+    path          TEXT,            -- файл относительно папки ленты на ПК
+    error         TEXT,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    updated_at    REAL
+);
 """
 
-STATES = frozenset({"new", "started", "watched", "dismissed"})
+STATES = frozenset({"new", "started", "watched", "dismissed", "archived"})
+
+# Скачивание на ПК: сколько раз пробовать ролик, который не скачался, и через
+# сколько повторять. «later» — трансляция или премьера, которая ещё не
+# закончилась: ждём без счёта попыток.
+CACHE_ATTEMPTS = 3
+CACHE_RETRY_SECONDS = 3600
+CACHE_STATUSES = frozenset({"cached", "later", "failed", "skipped", "deleted"})
 # Видны в ленте только эти; просмотренное и отклонённое из неё уходит.
 _ACTIVE = "('new', 'started')"
 
@@ -212,7 +233,10 @@ class Feed:
 
     def get(self, video_id: str) -> dict | None:
         row = self.conn.execute(
-            "SELECT * FROM feed WHERE video_id = ?", (video_id,)
+            "SELECT f.*, p.status AS cache FROM feed f "
+            "LEFT JOIN pc_cache p ON p.video_id = f.video_id "
+            "WHERE f.video_id = ?",
+            (video_id,),
         ).fetchone()
         return _item(row) if row else None
 
@@ -324,8 +348,9 @@ class Feed:
         no_shorts = "" if shorts else "AND f.is_short = 0"
         rows = self.conn.execute(
             f"""
-            SELECT f.* FROM feed f
+            SELECT f.*, p.status AS cache FROM feed f
             LEFT JOIN channels c ON c.channel_id = f.channel_id
+            LEFT JOIN pc_cache p ON p.video_id = f.video_id
             WHERE f.state IN {_ACTIVE}
               AND (f.source != 'rss' OR c.subscribed_at IS NOT NULL)
               {no_shorts}
@@ -476,6 +501,109 @@ class Feed:
             "history_added": history_added,
             "feed_marked": marked,
         }
+
+    # --- лента на ПК ---------------------------------------------------
+
+    def cache_candidates(self, limit: int = 1, *,
+                         now: float | None = None) -> list[dict]:
+        """Что домашнему ПК скачать следующим: непросмотренное из ленты, кроме
+        Shorts, в порядке просмотра — снизу вверх, то есть сперва то, до
+        чего дойдёшь раньше. Не скачавшееся пробуем снова не чаще раза
+        в час и не больше CACHE_ATTEMPTS раз."""
+        now = time.time() if now is None else now
+        retry_before = now - CACHE_RETRY_SECONDS
+        rows = self.conn.execute(
+            f"""
+            SELECT f.video_id, f.title, f.channel_title, f.published_at
+            FROM feed f
+            LEFT JOIN pc_cache p ON p.video_id = f.video_id
+            LEFT JOIN channels c ON c.channel_id = f.channel_id
+            WHERE f.state IN {_ACTIVE}
+              AND f.is_short = 0
+              AND (f.source != 'rss' OR c.subscribed_at IS NOT NULL)
+              AND (p.video_id IS NULL
+                   OR (p.status = 'later' AND p.updated_at < ?)
+                   OR (p.status = 'failed' AND p.attempts < ?
+                       AND p.updated_at < ?))
+            ORDER BY f.sort_at, f.video_id
+            LIMIT ?
+            """,
+            (retry_before, CACHE_ATTEMPTS, retry_before, limit),
+        ).fetchall()
+        return [dict(r, url=links.canonical(r["video_id"])) for r in rows]
+
+    def record_cache(self, video_id: str, status: str, *, size: int = 0,
+                     path: str | None = None, error: str | None = None) -> None:
+        """Отчёт ПК о ролике: скачан, отложен, не вышел, пропущен, удалён."""
+        if status not in CACHE_STATUSES:
+            raise ValueError(f"неизвестный статус {status!r}")
+        if not links.is_video_id(video_id):
+            raise ValueError(f"не похоже на id ролика: {video_id!r}")
+        self.conn.execute(
+            """
+            INSERT INTO pc_cache(video_id, status, bytes, path, error,
+                                 attempts, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(video_id) DO UPDATE SET
+                status = excluded.status,
+                bytes = excluded.bytes,
+                path = COALESCE(excluded.path, pc_cache.path),
+                error = excluded.error,
+                attempts = pc_cache.attempts + excluded.attempts,
+                updated_at = excluded.updated_at
+            """,
+            (video_id, status, size, path, error, int(status == "failed"),
+             time.time()),
+        )
+        self.conn.commit()
+
+    def request_cache_delete(self, video_id: str) -> dict | None:
+        """«Удалить с ПК»: файл сотрёт агент, когда выйдет на связь.
+        None — на ПК этого ролика нет."""
+        cur = self.conn.execute(
+            "UPDATE pc_cache SET status = 'delete', updated_at = ? "
+            "WHERE video_id = ? AND status = 'cached'",
+            (time.time(), video_id),
+        )
+        self.conn.commit()
+        return self.get(video_id) if cur.rowcount else None
+
+    def cache_deletions(self) -> list[dict]:
+        """Что агенту стереть с ПК по решению из приложения."""
+        rows = self.conn.execute(
+            "SELECT video_id, path FROM pc_cache WHERE status = 'delete'"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def cached_items(self) -> list[dict]:
+        """Всё, что лежит на ПК. Сперва ждущее решения — просмотренное,
+        отклонённое, отправленное в архив; потом непросмотренное по порядку
+        просмотра."""
+        rows = self.conn.execute(
+            f"""
+            SELECT f.*, p.status AS cache, p.bytes AS cache_bytes
+            FROM pc_cache p JOIN feed f ON f.video_id = p.video_id
+            WHERE p.status IN ('cached', 'delete')
+            ORDER BY f.state IN {_ACTIVE},
+                     CASE WHEN f.state IN {_ACTIVE} THEN f.sort_at
+                          ELSE -f.state_at END
+            """
+        ).fetchall()
+        return [_item(r) for r in rows]
+
+    def cache_summary(self) -> dict:
+        """Сколько роликов на ПК, сколько места и сколько ждёт решения."""
+        row = self.conn.execute(
+            """
+            SELECT COUNT(*) AS count,
+                   COALESCE(SUM(p.bytes), 0) AS bytes,
+                   COALESCE(SUM(f.state IN ('watched', 'dismissed')), 0)
+                       AS undecided
+            FROM pc_cache p JOIN feed f ON f.video_id = p.video_id
+            WHERE p.status = 'cached'
+            """
+        ).fetchone()
+        return dict(row)
 
 
 class Refresher:

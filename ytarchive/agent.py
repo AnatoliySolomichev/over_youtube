@@ -5,6 +5,9 @@
 включился, разобрал накопившееся, отчитался.
 
 Наружу открывать ничего не надо: агент всегда сам ходит к серверу.
+
+Когда заданий архива нет, агент качает ленту на ПК ([feed_cache]):
+непросмотренное по одному ролику с паузой. Задания архива всегда первыми.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import time
 import aiohttp
 
 from . import backup as backupmod
-from . import storage, worker
+from . import pccache, storage, worker
 from .config import Config
 from .db import Database
 
@@ -33,6 +36,7 @@ class Agent:
         self.db = Database(cfg.db_path)
         self.base = cfg.agent.hub_url
         self._headers = {"Authorization": f"Bearer {cfg.agent.token}"}
+        self._cache_full_reported = False
 
     # --- обмен с сервером ---------------------------------------------
 
@@ -139,6 +143,71 @@ class Agent:
         except backupmod.ArchiveUnavailable as exc:
             log.warning("%s", exc)
 
+    # --- лента на ПК ---------------------------------------------------
+
+    async def _cache_report(self, session: aiohttp.ClientSession,
+                            payload: dict) -> None:
+        try:
+            async with session.post(
+                f"{self.base}/agent/cache", json=payload, headers=self._headers
+            ) as resp:
+                resp.raise_for_status()
+        except Exception as exc:
+            # Не дошло — не страшно: сервер предложит ролик снова, а файл уже
+            # лежит, и yt-dlp второй раз его не качает.
+            log.warning("отчёт о ленте на ПК не дошёл: %s", exc)
+
+    async def _cache_step(self, session: aiohttp.ClientSession) -> bool:
+        """Шаг ленты на ПК: стереть то, что решено удалить, и скачать
+        следующий ролик. True — ролик скачан, можно сразу за следующим."""
+        fc = self.cfg.feed_cache
+        try:
+            async with session.get(
+                f"{self.base}/agent/cache", params={"limit": 1},
+                headers=self._headers,
+            ) as resp:
+                if resp.status == 404:
+                    return False  # сервер ещё старый
+                resp.raise_for_status()
+                data = await resp.json()
+        except aiohttp.ClientError as exc:
+            log.debug("лента на ПК: сервер не ответил: %s", exc)
+            return False
+
+        # Стирать — даже если скачивание выключили: решение уже принято.
+        for item in data.get("delete", []):
+            freed = await asyncio.to_thread(pccache.remove, item["video_id"], self.cfg)
+            log.info("лента на ПК: стёрт %s, освобождено %s",
+                     item["video_id"], storage.human_bytes(freed))
+            await self._cache_report(
+                session, {"video_id": item["video_id"], "status": "deleted"}
+            )
+
+        todo = data.get("download") or []
+        if not fc.enabled or not todo:
+            return False
+
+        ok, used, free = await asyncio.to_thread(pccache.room, self.cfg)
+        if not ok:
+            if not self._cache_full_reported:
+                log.warning("лента на ПК: места нет (занято %s, свободно %s)",
+                            storage.human_bytes(used), storage.human_bytes(free))
+                await self._cache_report(session, {
+                    "full": True, "used": used, "limit": fc.max_bytes, "free": free,
+                })
+                self._cache_full_reported = True
+            return False
+        self._cache_full_reported = False
+
+        item = todo[0]
+        log.info("лента на ПК: качаю %s — %s", item["video_id"], item.get("title"))
+        report = await asyncio.to_thread(pccache.fetch, item, self.cfg)
+        log.info("лента на ПК: %s → %s %s", item["video_id"], report["status"],
+                 report.get("error") or storage.human_bytes(report.get("bytes", 0)))
+        await self._cache_report(session, report)
+        await asyncio.sleep(fc.pause_seconds)
+        return True
+
     async def run(self) -> None:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=15)
         # Пауза перед повтором растёт от нескольких секунд до poll_seconds.
@@ -163,12 +232,16 @@ class Agent:
                     await self._run_command(command)
 
                 tasks = data.get("tasks", [])
-                if not tasks:
-                    await asyncio.sleep(self.cfg.agent.poll_seconds)
+                if tasks:
+                    for task in tasks:
+                        await self._run_task(session, task)
                     continue
 
-                for task in tasks:
-                    await self._run_task(session, task)
+                # Архиву делать нечего — время ленты на ПК. Скачали ролик —
+                # сразу снова спрашиваем: вдруг пришло задание архива.
+                if await self._cache_step(session):
+                    continue
+                await asyncio.sleep(self.cfg.agent.poll_seconds)
 
     def close(self) -> None:
         self.db.close()

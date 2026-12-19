@@ -223,3 +223,70 @@ class FeedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PcCacheTest(unittest.TestCase):
+    """Лента на ПК: что качать, повторы, удаление только по решению."""
+
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.feed = Feed(self.conn)
+        self.feed.subscribe(CH, "Канал")
+        self.feed.add_entries([entry(1, 100), entry(2, 200, short=True),
+                               entry(3, 300), entry(4, 400)])
+
+    def tearDown(self):
+        self.conn.close()
+
+    def ids(self, limit=10, **kw):
+        return [c["video_id"] for c in self.feed.cache_candidates(limit, **kw)]
+
+    def test_candidates_in_watching_order_without_shorts(self):
+        self.assertEqual(self.ids(), [vid(1), vid(3), vid(4)])
+        self.feed.set_state(vid(1), "watched")
+        self.assertEqual(self.ids(limit=1), [vid(3)])
+        self.assertEqual(self.feed.cache_candidates(1)[0]["url"],
+                         "https://www.youtube.com/watch?v=" + vid(3))
+
+    def test_retry_rules(self):
+        now = time.time()
+        self.feed.record_cache(vid(1), "cached", size=1000, path="Канал/a.mp4")
+        self.feed.record_cache(vid(3), "failed", error="403")
+        self.feed.record_cache(vid(4), "later", error="is_upcoming")
+        self.assertEqual(self.ids(now=now), [])
+        # Через час — снова, но не больше трёх неудач.
+        self.assertEqual(self.ids(now=now + 3700), [vid(3), vid(4)])
+        self.feed.record_cache(vid(3), "failed")
+        self.feed.record_cache(vid(3), "failed")
+        self.assertEqual(self.ids(now=now + 3700), [vid(4)])
+        self.feed.record_cache(vid(4), "skipped", error="длиннее 4 ч")
+        self.assertEqual(self.ids(now=now + 99999), [])
+        with self.assertRaises(ValueError):
+            self.feed.record_cache(vid(1), "лежит")
+
+    def test_delete_only_on_request(self):
+        self.feed.record_cache(vid(1), "cached", size=1000, path="Канал/a.mp4")
+        self.assertEqual(self.feed.get(vid(1))["cache"], "cached")
+        # Просмотр сам ничего не удаляет.
+        self.feed.set_state(vid(1), "watched")
+        self.assertEqual(self.feed.cache_deletions(), [])
+        self.assertIsNone(self.feed.request_cache_delete(vid(3)))   # не на ПК
+        self.assertEqual(self.feed.request_cache_delete(vid(1))["cache"], "delete")
+        self.assertEqual(self.feed.cache_deletions(),
+                         [{"video_id": vid(1), "path": "Канал/a.mp4"}])
+        self.feed.record_cache(vid(1), "deleted")
+        self.assertEqual(self.feed.cache_deletions(), [])
+        self.assertEqual(self.feed.cached_items(), [])
+
+    def test_cached_items_undecided_first(self):
+        for n in (1, 3, 4):
+            self.feed.record_cache(vid(n), "cached", size=n * 100)
+        self.feed.set_state(vid(4), "watched")
+        self.assertEqual([i["video_id"] for i in self.feed.cached_items()],
+                         [vid(4), vid(1), vid(3)])
+        self.assertEqual(self.feed.cache_summary(),
+                         {"count": 3, "bytes": 800, "undecided": 1})
+        # «В архив» — не «ждёт решения»: решение уже принято.
+        self.feed.set_state(vid(1), "archived")
+        self.assertEqual(self.feed.cache_summary()["undecided"], 1)
+        self.assertNotIn(vid(1), [i["video_id"] for i in self.feed.items()])
