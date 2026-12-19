@@ -70,6 +70,9 @@ data class FeedResponse(
 @Serializable
 data class StateBody(val state: String)
 
+@Serializable
+data class PositionBody(val position: Double, val duration: Int? = null)
+
 /** Пустое тело — «в самый верх». */
 @Serializable
 data class MoveBody(val up: Int? = null, val above: String? = null)
@@ -99,6 +102,9 @@ interface FeedApi {
 
     @POST("api/feed/{id}/state")
     suspend fun setState(@Path("id") videoId: String, @Body body: StateBody): FeedItem
+
+    @POST("api/feed/{id}/position")
+    suspend fun setPosition(@Path("id") videoId: String, @Body body: PositionBody): FeedItem
 
     @POST("api/feed/{id}/move")
     suspend fun move(@Path("id") videoId: String, @Body body: MoveBody): FeedItem

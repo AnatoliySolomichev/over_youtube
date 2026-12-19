@@ -49,6 +49,23 @@ object Icons {
         moveTo(8f, 5.5f); lineTo(18.5f, 12f); lineTo(8f, 18.5f); close()
     }
 
+    val Pause = icon("pause") {
+        moveTo(8.5f, 5.5f); lineTo(8.5f, 18.5f)
+        moveTo(15.5f, 5.5f); lineTo(15.5f, 18.5f)
+    }
+
+    val Next = icon("next") {
+        moveTo(6f, 6f); lineTo(14f, 12f); lineTo(6f, 18f); close()
+        moveTo(18f, 6f); lineTo(18f, 18f)
+    }
+
+    val Moon = icon("moon") {
+        moveTo(19f, 14.5f)
+        arcToRelative(7.5f, 7.5f, 0f, true, true, -9.5f, -9.5f)
+        arcToRelative(6f, 6f, 0f, false, false, 9.5f, 9.5f)
+        close()
+    }
+
     val Archive = icon("archive") {
         moveTo(4f, 5f); lineTo(20f, 5f); lineTo(20f, 9f); lineTo(4f, 9f); close()
         moveTo(5.5f, 9f); lineTo(5.5f, 19f); lineTo(18.5f, 19f); lineTo(18.5f, 9f)

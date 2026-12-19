@@ -68,11 +68,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
+import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
-fun FeedScreen(vm: FeedViewModel = viewModel(), onOpenPc: () -> Unit = {}) {
+fun FeedScreen(
+    vm: FeedViewModel = viewModel(),
+    onOpenPc: () -> Unit = {},
+    onOpenPlayer: () -> Unit = {},
+) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
@@ -129,6 +134,14 @@ fun FeedScreen(vm: FeedViewModel = viewModel(), onOpenPc: () -> Unit = {}) {
     // Смотрится снизу вверх: внизу экрана — самый старый непросмотренный. reverseLayout
     // прижимает список к низу, поэтому новое, приходящее сверху, ничего не сдвигает.
     val bottomUp = remember(state.items) { state.items.asReversed() }
+    val player by PlayerController.state.collectAsStateWithLifecycle()
+
+    // Свой плеер: с нажатого ролика и дальше вверх по ленте, один за другим.
+    val play: (FeedItem) -> Unit = { item ->
+        val start = bottomUp.indexOfFirst { it.videoId == item.videoId }.coerceAtLeast(0)
+        PlayerController.play(context, bottomUp.drop(start))
+        onOpenPlayer()
+    }
 
     // Новые ролики, попавшие на экран, считаются увиденными — плашка «↑ N новых» тает.
     LaunchedEffect(listState, state.fresh.isNotEmpty()) {
@@ -168,6 +181,7 @@ fun FeedScreen(vm: FeedViewModel = viewModel(), onOpenPc: () -> Unit = {}) {
             )
         },
         snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = { MiniPlayer(player, onOpenPlayer) },
     ) { padding ->
         PullToRefreshBox(
             isRefreshing = state.refreshing,
@@ -191,7 +205,7 @@ fun FeedScreen(vm: FeedViewModel = viewModel(), onOpenPc: () -> Unit = {}) {
                             VideoRow(
                                 item = item,
                                 fresh = item.videoId in state.fresh,
-                                onClick = { openInYouTube(context, item) },
+                                onClick = { play(item) },
                                 onLongClick = { menuFor = item },
                             )
                         }

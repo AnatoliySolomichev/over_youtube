@@ -1,0 +1,430 @@
+package io.github.anatoliysolomichev.overyoutube.player
+
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.MediaSource
+import io.github.anatoliysolomichev.overyoutube.data.Api
+import io.github.anatoliysolomichev.overyoutube.data.FeedItem
+import io.github.anatoliysolomichev.overyoutube.data.PositionBody
+import io.github.anatoliysolomichev.overyoutube.data.StateBody
+import io.github.anatoliysolomichev.overyoutube.youtube.NotPlayable
+import io.github.anatoliysolomichev.overyoutube.youtube.YouTube
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.schabi.newpipe.extractor.exceptions.AgeRestrictedContentException
+import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
+import org.schabi.newpipe.extractor.exceptions.GeographicRestrictionException
+import org.schabi.newpipe.extractor.exceptions.PrivateContentException
+import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
+
+/**
+ * Плеер на всё приложение: один ExoPlayer, очередь в порядке ленты, отметки
+ * и позиции на сервере. Живёт в процессе приложения; PlaybackService
+ * оборачивает его в MediaSession — для игры в фоне и управления из шторки.
+ *
+ * Очередь: играет текущий ролик, а следующий готовится заранее и добавляется
+ * в плейлист плеера, чтобы переход был без паузы. Ссылки YouTube живут
+ * несколько часов, поэтому дальше одного ролика вперёд не готовим.
+ */
+@OptIn(UnstableApi::class)
+object PlayerController {
+    private const val TAG = "Player"
+    private const val REPORT_EVERY_MS = 15_000L
+
+    data class State(
+        val current: FeedItem? = null,
+        /** Что дальше — выше по ленте. */
+        val upNext: List<FeedItem> = emptyList(),
+        val loading: Boolean = false,
+        /** Последняя неудача — ролик пропущен или не открылся. */
+        val error: String? = null,
+        val isPlaying: Boolean = false,
+        val speed: Float = 1f,
+        /** Таймер сна: когда остановиться (мс от эпохи) или «в конце ролика». */
+        val sleepAt: Long? = null,
+        val sleepAtEnd: Boolean = false,
+    )
+
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state.asStateFlow()
+
+    /** Ролики, которые плеер досмотрел и отметил, — лента убирает их сразу. */
+    private val _done = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val done: SharedFlow<String> = _done.asSharedFlow()
+
+    var player: ExoPlayer? = null
+        private set
+
+    private lateinit var app: Context
+    private val scope = MainScope()
+    private var queue: List<FeedItem> = emptyList()
+    private var index = 0
+    private val inPlayer = mutableSetOf<String>()
+    private val marked = mutableSetOf<String>()
+    private val retried = mutableSetOf<String>()
+    private var loadJob: Job? = null
+    private var prefetchJob: Job? = null
+    /** Какой ролик сейчас готовится заранее — чтобы не просить YouTube дважды. */
+    private var prefetching: String? = null
+    private var reportJob: Job? = null
+    private var sleepJob: Job? = null
+
+    private val prefs by lazy { app.getSharedPreferences("player", Context.MODE_PRIVATE) }
+
+    fun ensurePlayer(context: Context): ExoPlayer {
+        player?.let { return it }
+        app = context.applicationContext
+        val exo = ExoPlayer.Builder(app)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build(),
+                /* handleAudioFocus = */ true,
+            )
+            // Наушники выдернули — пауза, а не крик на весь вагон.
+            .setHandleAudioBecomingNoisy(true)
+            // С погасшим экраном не даём уснуть процессору и Wi-Fi.
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setSeekBackIncrementMs(10_000)
+            .setSeekForwardIncrementMs(10_000)
+            .build()
+        exo.setPlaybackSpeed(prefs.getFloat("speed", 1f))
+        exo.addListener(listener)
+        player = exo
+        _state.update { it.copy(speed = exo.playbackParameters.speed) }
+        return exo
+    }
+
+    // --- очередь --------------------------------------------------------
+
+    /** Играть items по порядку ленты, начиная с startAt. */
+    fun play(context: Context, items: List<FeedItem>, startAt: Int = 0) {
+        val exo = ensurePlayer(context)
+        context.startService(Intent(context, PlaybackService::class.java))
+        reportPosition()
+        queue = items
+        index = startAt
+        inPlayer.clear()
+        retried.clear()
+        exo.stop()
+        exo.clearMediaItems()
+        _state.update { it.copy(error = null) }
+        load(index)
+    }
+
+    /** Следующий по ленте; текущий не отмечается. */
+    fun next() {
+        val exo = player ?: return
+        reportPosition()
+        if (exo.hasNextMediaItem()) exo.seekToNextMediaItem() else jumpTo(index + 1)
+    }
+
+    fun jumpTo(i: Int) {
+        if (i !in queue.indices) return
+        reportPosition()
+        index = i
+        inPlayer.clear()
+        load(index)
+    }
+
+    fun jumpTo(item: FeedItem) = jumpTo(queue.indexOfFirst { it.videoId == item.videoId })
+
+    /** «Просмотрено» или «не интересно» — и к следующему. */
+    fun markAndNext(state: String) {
+        val item = queue.getOrNull(index) ?: return
+        mark(item, state)
+        if (index + 1 < queue.size) next() else stop()
+    }
+
+    fun stop() {
+        reportPosition()
+        loadJob?.cancel()
+        prefetchJob?.cancel()
+        setSleepTimer(null)
+        player?.run { stop(); clearMediaItems() }
+        queue = emptyList()
+        inPlayer.clear()
+        _state.update { State(speed = it.speed) }
+        if (::app.isInitialized) app.stopService(Intent(app, PlaybackService::class.java))
+    }
+
+    /** PlaybackService уничтожается — плеер больше не нужен. */
+    fun release() {
+        reportPosition()
+        sleepJob?.cancel()
+        player?.run { removeListener(listener); release() }
+        player = null
+        queue = emptyList()
+        inPlayer.clear()
+        _state.update { State(speed = it.speed) }
+    }
+
+    // --- скорость, таймер сна, видео в фоне -------------------------------
+
+    fun setSpeed(speed: Float) {
+        player?.setPlaybackSpeed(speed)
+        prefs.edit().putFloat("speed", speed).apply()
+    }
+
+    /** minutes: null — выключить, 0 — в конце ролика, иначе через N минут. */
+    fun setSleepTimer(minutes: Int?) {
+        sleepJob?.cancel()
+        player?.pauseAtEndOfMediaItems = minutes == 0
+        when (minutes) {
+            null -> _state.update { it.copy(sleepAt = null, sleepAtEnd = false) }
+            0 -> _state.update { it.copy(sleepAt = null, sleepAtEnd = true) }
+            else -> {
+                val ms = minutes * 60_000L
+                _state.update { it.copy(sleepAt = System.currentTimeMillis() + ms, sleepAtEnd = false) }
+                sleepJob = scope.launch {
+                    delay(ms)
+                    player?.pause()
+                    _state.update { it.copy(sleepAt = null) }
+                }
+            }
+        }
+    }
+
+    /** Экран с видео не виден — видеодорожку не качаем и не декодируем. */
+    fun setVideoVisible(visible: Boolean) {
+        val exo = player ?: return
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, !visible)
+            .build()
+    }
+
+    fun currentPositionSec(): Int = ((player?.currentPosition ?: 0) / 1000).toInt()
+
+    // --- загрузка роликов ---------------------------------------------------
+
+    private suspend fun buildSource(item: FeedItem): MediaSource = withContext(Dispatchers.IO) {
+        val playable = YouTube.resolve(item.videoId)
+        Sources.mediaSource(playable, item.thumbnail.ifEmpty { null })
+    }
+
+    private fun resumeMs(item: FeedItem): Long {
+        val duration = item.duration ?: Int.MAX_VALUE
+        return if (item.position > 5 && item.position < duration - 10) (item.position * 1000).toLong() else 0
+    }
+
+    private fun load(i: Int, keepPositionMs: Long? = null) {
+        val item = queue.getOrNull(i) ?: return
+        loadJob?.cancel()
+        prefetchJob?.cancel()
+        prefetching = null
+        publish(loading = true)
+        loadJob = scope.launch {
+            val source = try {
+                buildSource(item)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                skip(item, e)
+                return@launch
+            }
+            val exo = player ?: return@launch
+            exo.setMediaSource(source, keepPositionMs ?: resumeMs(item))
+            inPlayer.clear()
+            inPlayer += item.videoId
+            exo.prepare()
+            exo.play()
+            publish(loading = false)
+            prefetch()
+        }
+    }
+
+    private fun prefetch() {
+        val next = queue.getOrNull(index + 1) ?: return
+        if (next.videoId in inPlayer || next.videoId == prefetching) return
+        prefetchJob?.cancel()
+        prefetching = next.videoId
+        prefetchJob = scope.launch {
+            val source = try {
+                buildSource(next)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // Не страшно: когда дойдёт очередь, попробуем ещё раз — и
+                // если опять не выйдет, ролик будет пропущен с объяснением.
+                Log.w(TAG, "заранее не подготовился ${next.videoId}: ${e.message}")
+                return@launch
+            } finally {
+                if (prefetching == next.videoId) prefetching = null
+            }
+            if (queue.getOrNull(index + 1)?.videoId == next.videoId) {
+                player?.addMediaSource(source)
+                inPlayer += next.videoId
+            }
+        }
+    }
+
+    /** Ролик не играется — говорим почему и идём дальше. */
+    private fun skip(item: FeedItem, e: Exception) {
+        val why = describe(e)
+        Log.w(TAG, "не играется ${item.videoId}: $why", e)
+        _state.update { it.copy(error = "«${item.title.orEmpty().take(60)}»: $why") }
+        // «Докажи, что не робот» — это про весь IP, а не про ролик: следующие
+        // ролики не откроются тоже, а каждая попытка только продлевает запрет.
+        if (isBotCheck(e)) {
+            publish(loading = false)
+            return
+        }
+        if (index + 1 < queue.size) {
+            index += 1
+            load(index)
+        } else {
+            publish(loading = false)
+        }
+    }
+
+    private fun isBotCheck(e: Throwable): Boolean =
+        e is SignInConfirmNotBotException || e is ReCaptchaException ||
+            e.cause?.let(::isBotCheck) == true
+
+    private fun describe(e: Throwable): String = when {
+        e is NotPlayable -> e.message.orEmpty()
+        isBotCheck(e) -> "YouTube временно просит доказать, что ты не робот (так бывает после " +
+            "частых запросов с домашнего IP). Пока — «Открыть в YouTube»; обычно проходит за час-другой"
+        e is AgeRestrictedContentException -> "ролик 18+ — без входа в аккаунт YouTube его не отдаёт"
+        e is GeographicRestrictionException -> "ролик недоступен в этой стране"
+        e is PrivateContentException -> "ролик скрыт автором"
+        e is ContentNotAvailableException -> "ролик недоступен: ${e.message?.take(80)}"
+        e is IOException -> "нет связи с YouTube"
+        else -> e.message?.take(120) ?: e.javaClass.simpleName
+    }
+
+    // --- отметки и позиции на сервере ---------------------------------------
+
+    private fun mark(item: FeedItem, state: String) {
+        if (!marked.add(item.videoId)) return
+        scope.launch {
+            runCatching { Api.feed.setState(item.videoId, StateBody(state)) }
+                .onFailure { Log.w(TAG, "отметка не дошла: ${it.message}") }
+            _done.emit(item.videoId)
+        }
+    }
+
+    private fun reportPosition() {
+        val exo = player ?: return
+        val id = exo.currentMediaItem?.mediaId ?: return
+        if (id in marked) return
+        val position = exo.currentPosition / 1000.0
+        if (position < 5) return
+        val duration = exo.duration.takeIf { it != C.TIME_UNSET }?.div(1000)?.toInt()
+        queue = queue.map { if (it.videoId == id) it.copy(position = position, duration = duration) else it }
+        scope.launch {
+            runCatching { Api.feed.setPosition(id, PositionBody(position, duration)) }
+        }
+    }
+
+    private fun publish(loading: Boolean = _state.value.loading) {
+        _state.update {
+            it.copy(
+                current = queue.getOrNull(index),
+                upNext = queue.drop(index + 1).take(30),
+                loading = loading,
+                isPlaying = player?.isPlaying == true,
+            )
+        }
+    }
+
+    private val listener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val id = mediaItem?.mediaId ?: return
+            val newIndex = queue.indexOfFirst { it.videoId == id }
+            if (newIndex < 0) return
+            val previous = queue.getOrNull(index)
+            // Сам перешёл к следующему — значит, прежний досмотрен до конца.
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previous != null && previous.videoId != id) {
+                mark(previous, "watched")
+            }
+            index = newIndex
+            if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                resumeMs(queue[index]).takeIf { it > 0 }?.let { player?.seekTo(it) }
+            }
+            publish()
+            prefetch()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState != Player.STATE_ENDED) return
+            // Кончился последний ролик плейлиста — заранее следующий не
+            // подготовился. Отмечаем и берём его сейчас.
+            queue.getOrNull(index)?.let { mark(it, "watched") }
+            // Встал на паузу сам — по таймеру сна «в конце ролика»: дальше не идём.
+            if (player?.playWhenReady == false) {
+                publish(loading = false)
+                return
+            }
+            if (index + 1 < queue.size) {
+                index += 1
+                load(index)
+            } else {
+                publish(loading = false)
+            }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            // Таймер «в конце ролика»: плеер встал на последнем кадре.
+            if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                queue.getOrNull(index)?.let { mark(it, "watched") }
+                setSleepTimer(null)
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            publish()
+            reportJob?.cancel()
+            if (isPlaying) {
+                reportJob = scope.launch {
+                    while (isActive) {
+                        delay(REPORT_EVERY_MS)
+                        reportPosition()
+                    }
+                }
+            } else {
+                reportPosition()
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val item = queue.getOrNull(index) ?: return
+            // Ссылки YouTube живут несколько часов: после долгой паузы сервер
+            // отвечает 403. Берём свежие и продолжаем с того же места.
+            if (retried.add(item.videoId)) {
+                Log.w(TAG, "ошибка плеера, беру свежие ссылки: ${error.errorCodeName}")
+                load(index, keepPositionMs = player?.currentPosition ?: 0)
+            } else {
+                skip(item, error)
+            }
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            _state.update { it.copy(speed = playbackParameters.speed) }
+        }
+    }
+}

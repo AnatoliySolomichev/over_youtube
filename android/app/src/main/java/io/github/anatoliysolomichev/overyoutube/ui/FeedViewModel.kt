@@ -10,6 +10,7 @@ import io.github.anatoliysolomichev.overyoutube.data.Meta
 import io.github.anatoliysolomichev.overyoutube.data.MarkOlderBody
 import io.github.anatoliysolomichev.overyoutube.data.MoveBody
 import io.github.anatoliysolomichev.overyoutube.data.StateBody
+import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -52,6 +53,15 @@ class FeedViewModel : ViewModel() {
     val events = _events.asSharedFlow()
 
     private var loadJob: Job? = null
+
+    init {
+        // Плеер досмотрел и отметил ролик — из ленты он уходит сразу.
+        viewModelScope.launch {
+            PlayerController.done.collect { id ->
+                _state.update { s -> s.copy(items = s.items.filterNot { it.videoId == id }) }
+            }
+        }
+    }
 
     /** Забирает ленту. pulled — потянули вниз: сначала просим сервер обойти каналы. */
     fun load(pulled: Boolean = false) {
