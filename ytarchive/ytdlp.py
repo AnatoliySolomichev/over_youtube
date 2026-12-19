@@ -183,6 +183,10 @@ def download_media(
         args += ["--merge-output-format", "mp4", "--embed-metadata"]
 
     opts = _opts(cfg, args)
+    # По умолчанию yt-dlp глотает ошибку скачивания и возвращает метаданные,
+    # будто всё прошло: при 403 в архиве оставалась папка без видео, а задание
+    # считалось выполненным. Пусть падает — тогда видно «Не скачалось».
+    opts["ignoreerrors"] = False
     if progress:
         opts["progress_hooks"] = [progress]
 

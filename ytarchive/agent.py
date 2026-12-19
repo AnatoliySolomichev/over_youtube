@@ -26,6 +26,8 @@ from .db import Database
 log = logging.getLogger(__name__)
 
 RETRY_FIRST_SECONDS = 5.0
+CACHE_FAILURES_BEFORE_PAUSE = 3
+CACHE_PAUSE_SECONDS = 3600
 
 
 class Agent:
@@ -37,6 +39,11 @@ class Agent:
         self.base = cfg.agent.hub_url
         self._headers = {"Authorization": f"Bearer {cfg.agent.token}"}
         self._cache_full_reported = False
+        # Несколько неудач подряд — это обычно общий сбой (YouTube поменял
+        # защиту, yt-dlp устарел), а не плохие ролики. Тогда лента на ПК
+        # ждёт час, чтобы не истратить попытки всех роликов разом.
+        self._cache_failures = 0
+        self._cache_paused_until = 0.0
 
     # --- обмен с сервером ---------------------------------------------
 
@@ -184,7 +191,7 @@ class Agent:
             )
 
         todo = data.get("download") or []
-        if not fc.enabled or not todo:
+        if not fc.enabled or not todo or time.time() < self._cache_paused_until:
             return False
 
         ok, used, free = await asyncio.to_thread(pccache.room, self.cfg)
@@ -205,6 +212,14 @@ class Agent:
         log.info("лента на ПК: %s → %s %s", item["video_id"], report["status"],
                  report.get("error") or storage.human_bytes(report.get("bytes", 0)))
         await self._cache_report(session, report)
+
+        self._cache_failures = self._cache_failures + 1 if report["status"] == "failed" else 0
+        if self._cache_failures >= CACHE_FAILURES_BEFORE_PAUSE:
+            log.warning("лента на ПК: %d неудачи подряд — пауза на час. Последняя: %s",
+                        self._cache_failures, report.get("error"))
+            self._cache_paused_until = time.time() + CACHE_PAUSE_SECONDS
+            self._cache_failures = 0
+            return False
         await asyncio.sleep(fc.pause_seconds)
         return True
 

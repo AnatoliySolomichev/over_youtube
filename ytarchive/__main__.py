@@ -71,6 +71,21 @@ def cmd_doctor(cfg, _args) -> int:
         "запусти scripts/setup.sh — без JS-рантайма YouTube отдаёт не все форматы",
     )
 
+    # yt-dlp стареет за месяцы: в декабре 2026 июльская версия получала 403
+    # на каждом ролике, и архив ломался молча.
+    try:
+        import yt_dlp
+        from datetime import date
+
+        ver = yt_dlp.version.__version__
+        y, m, d = (int(x) for x in ver.split(".")[:3])
+        age = (date.today() - date(y, m, d)).days
+        check(f"yt-dlp {ver}", age <= 60,
+              f"старше {age} дней — YouTube меняет защиту, и старые версии ловят 403. "
+              f"Обнови: .venv/bin/pip install -U yt-dlp yt-dlp-ejs")
+    except Exception as exc:
+        check("yt-dlp", False, f"{exc}")
+
     try:
         import yt_dlp_ejs  # noqa: F401
 

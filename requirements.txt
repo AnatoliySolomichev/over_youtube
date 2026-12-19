@@ -4,13 +4,13 @@
 # curl-cffi обязателен для impersonation: без него YouTube отвечает 429/403.
 # Верхняя граница версии не случайна — свежие yt-dlp помечает как
 # unsupported и молча игнорирует.
-yt-dlp>=2026.7.4
+yt-dlp>=2026.12.12
 curl-cffi>=0.5.10,<0.14
 
 # Решатель JS-задач YouTube. Одного deno мало: без этого пакета yt-dlp
 # пишет "n challenge solving failed: Some formats may be missing" — часть
 # качеств просто не появляется в списке.
-yt-dlp-ejs>=0.8
+yt-dlp-ejs>=0.9
 
 # PO token provider. Без него YouTube не отдаёт субтитры вообще:
 # "Subtitles for these languages are missing: en, ru".
