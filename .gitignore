@@ -14,3 +14,16 @@ archive/
 *.db
 *.db-wal
 *.db-shm
+
+# Android: сборка и локальные секреты (local.properties — путь к SDK и
+# токен приложения, в git не попадает никогда).
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.apk
+*.aab
+*.keystore
+*.jks
