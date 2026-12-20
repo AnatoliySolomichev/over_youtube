@@ -142,3 +142,19 @@ def find_similar(
     ]
     scored.sort(key=lambda item: item[1], reverse=True)
     return scored[:limit]
+
+
+def similar_pairs(tags: list[str], *, threshold: float = 0.8) -> list[tuple[str, str]]:
+    """Пары тегов, которые, возможно, стоит слить: похожие написанием
+    («антисоветизм» — «антисоветчик») или один — начало другого
+    («конспирология» — «конспирология_теория_заговора»). Решает человек:
+    пары только подсказка."""
+    pairs = []
+    ordered = sorted(set(tags))
+    for i, a in enumerate(ordered):
+        for b in ordered[i + 1:]:
+            short, long_ = sorted((a, b), key=len)
+            prefix = len(short) >= 5 and long_.startswith(short)
+            if prefix or SequenceMatcher(None, a, b).ratio() >= threshold:
+                pairs.append((a, b))
+    return pairs

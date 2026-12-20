@@ -376,6 +376,81 @@ class Database:
             (limit,),
         ).fetchall()
 
+    def tag_registry(self) -> list[sqlite3.Row]:
+        """Все теги, и с роликами, и заведённые заранее: сперва частые."""
+        return self.conn.execute(
+            "SELECT tag, uses, first_seen FROM tags ORDER BY uses DESC, tag"
+        ).fetchall()
+
+    def add_tags(self, tag_list: list[str]) -> int:
+        """Заводит теги заранее, без роликов, — чтобы подсказки при вводе
+        знали их сразу. Возвращает, сколько новых."""
+        now = time.time()
+        before = self.conn.total_changes
+        self.conn.executemany(
+            "INSERT INTO tags(tag, first_seen, uses) VALUES(?, ?, 0) "
+            "ON CONFLICT(tag) DO NOTHING",
+            [(t, now) for t in tag_list if t],
+        )
+        self.conn.commit()
+        return self.conn.total_changes - before
+
+    def merge_tag(self, old: str, new: str) -> int:
+        """Сливает тег old в new: у роликов, в реестре, а дальше old сам
+        превращается в new (псевдоним). new может быть и новым именем —
+        тогда это переименование. Возвращает, у скольких роликов поменялось."""
+        if not old or not new or old == new:
+            raise ValueError("нужны два разных тега")
+        row = self.conn.execute("SELECT first_seen FROM tags WHERE tag = ?", (old,)).fetchone()
+        if row is None:
+            raise LookupError(f"нет тега #{old}")
+        self.conn.execute(
+            "INSERT INTO tags(tag, first_seen, uses) VALUES(?, ?, 0) "
+            "ON CONFLICT(tag) DO UPDATE SET first_seen = MIN(first_seen, excluded.first_seen)",
+            (new, row["first_seen"] or time.time()),
+        )
+        videos = [r["video_id"] for r in self.conn.execute(
+            "SELECT video_id FROM video_tags WHERE tag = ?", (old,))]
+        for video_id in videos:
+            self.conn.execute(
+                "INSERT INTO video_tags(video_id, tag) VALUES(?, ?) ON CONFLICT DO NOTHING",
+                (video_id, new),
+            )
+        self.conn.execute("DELETE FROM video_tags WHERE tag = ?", (old,))
+        self.conn.execute(
+            "UPDATE tags SET uses = (SELECT COUNT(*) FROM video_tags WHERE tag = ?) "
+            "WHERE tag = ?", (new, new),
+        )
+        self.conn.execute("DELETE FROM tags WHERE tag = ?", (old,))
+        # Цепочки не нужны: всё, что вело в old, теперь ведёт в new.
+        self.conn.execute("UPDATE tag_aliases SET canonical = ? WHERE canonical = ?", (new, old))
+        self.conn.execute("DELETE FROM tag_aliases WHERE alias = ?", (new,))
+        self.conn.execute(
+            "INSERT INTO tag_aliases(alias, canonical) VALUES(?, ?) "
+            "ON CONFLICT(alias) DO UPDATE SET canonical = excluded.canonical",
+            (old, new),
+        )
+        # Заметки помечаем: notes.md в архиве перепишется с новым тегом.
+        if videos:
+            marks = ",".join("?" * len(videos))
+            self.conn.execute(
+                f"UPDATE notes SET synced_at = NULL WHERE video_id IN ({marks})", videos)
+        self.conn.commit()
+        return len(videos)
+
+    def delete_tag(self, tag: str) -> None:
+        """Убирает тег из реестра — только если он ни у одного ролика."""
+        row = self.conn.execute("SELECT uses FROM tags WHERE tag = ?", (tag,)).fetchone()
+        if row is None:
+            raise LookupError(f"нет тега #{tag}")
+        used = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM video_tags WHERE tag = ?", (tag,)).fetchone()["n"]
+        if used:
+            raise ValueError(f"#{tag} стоит у {used} роликов — его можно только слить с другим")
+        self.conn.execute("DELETE FROM tags WHERE tag = ?", (tag,))
+        self.conn.execute("DELETE FROM tag_aliases WHERE canonical = ?", (tag,))
+        self.conn.commit()
+
     def resolve_alias(self, tag: str) -> str:
         row = self.conn.execute(
             "SELECT canonical FROM tag_aliases WHERE alias = ?", (tag,)

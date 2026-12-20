@@ -1,10 +1,12 @@
-import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase
 
 from ytarchive.api import AppApi
+from ytarchive.db import Database
 from ytarchive.feed import Feed
 from ytarchive.rss import Entry
 
@@ -18,7 +20,10 @@ def vid(n: int) -> str:
 
 class ApiTest(AioHTTPTestCase):
     async def get_application(self):
-        self.conn = sqlite3.connect(":memory:")
+        # Как в hub: лента и реестр тегов в одной базе.
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self.tmp.name) / "hub.db")
+        self.conn = self.db.conn
         self.feed = Feed(self.conn)
         self.looked_up = []
         app = web.Application()
@@ -29,7 +34,8 @@ class ApiTest(AioHTTPTestCase):
                                     "default_profile": "360p"},
                               pc_status=lambda: {"online": True,
                                                  "lan": ["http://192.168.0.5:8098"],
-                                                 "lan_token": "lan-key"}).routes())
+                                                 "lan_token": "lan-key"},
+                              db=self.db).routes())
         return app
 
     async def fake_archive(self, video_id, comment, profile):
@@ -44,7 +50,8 @@ class ApiTest(AioHTTPTestCase):
 
     async def asyncTearDown(self):
         await super().asyncTearDown()
-        self.conn.close()
+        self.db.close()
+        self.tmp.cleanup()
 
     def fill(self, *numbers: int) -> None:
         self.feed.add_entries(
@@ -214,6 +221,72 @@ class ApiTest(AioHTTPTestCase):
     async def test_refresh_without_refresher(self):
         resp = await self.client.post("/api/refresh", headers=AUTH)
         self.assertEqual(resp.status, 503)
+
+    async def test_someday(self):
+        self.feed.subscribe(CH)
+        self.fill(1, 2)
+        resp = await self.client.post("/api/someday", headers=AUTH, json={"video_id": vid(1)})
+        self.assertEqual((await resp.json())["state"], "someday")
+        # Ролик не из ленты — из похожих.
+        resp = await self.client.post("/api/someday", headers=AUTH, json={
+            "video_id": vid(7), "title": "Похожий", "channel_title": "Другой канал",
+            "duration": 300})
+        self.assertEqual(resp.status, 200)
+        resp = await self.client.get("/api/someday", headers=AUTH)
+        data = await resp.json()
+        self.assertEqual({i["video_id"] for i in data["items"]}, {vid(1), vid(7)})
+        self.assertEqual(await self.feed_ids(), [vid(2)])     # из ленты ушёл
+        resp = await self.client.get("/api/history", headers=AUTH)
+        self.assertEqual((await resp.json())["items"], [])    # и это не история
+        # Вернуть в ленту.
+        await self.client.post(f"/api/feed/{vid(1)}/state", headers=AUTH, json={"state": "new"})
+        self.assertIn(vid(1), await self.feed_ids())
+        resp = await self.client.post("/api/someday", headers=AUTH, json={"video_id": "нет"})
+        self.assertEqual(resp.status, 400)
+
+    async def test_archive_video_not_in_feed(self):
+        resp = await self.client.post(f"/api/feed/{vid(8)}/archive", headers=AUTH,
+                                      json={"comment": "#наука", "title": "Из похожих"})
+        self.assertEqual((await resp.json())["state"], "archived")
+        self.assertEqual(self.feed.get(vid(8))["title"], "Из похожих")
+        resp = await self.client.post(f"/api/feed/{vid(9)}/archive", headers=AUTH, json={})
+        self.assertEqual(resp.status, 404)                    # без названия — не заводим
+
+    async def test_tags(self):
+        resp = await self.client.post("/api/tags", headers=AUTH, json={
+            "text": "#Наука #война #война #конспирология #конспирология_теория_заговора #лож"})
+        self.assertEqual((await resp.json())["added"], 5)
+        self.db.save_note(vid(1), text="", raw="#ложь", tag_list=["лож"])
+
+        resp = await self.client.get("/api/tags", headers=AUTH)
+        data = await resp.json()
+        self.assertEqual(data["tags"][0], {"tag": "лож", "uses": 1})   # частые — первыми
+        self.assertIn({"a": "конспирология", "b": "конспирология_теория_заговора"},
+                      data["similar"])
+
+        # Переименовать опечатку: у ролика тег меняется, старый ведёт в новый.
+        resp = await self.client.post("/api/tags/merge", headers=AUTH,
+                                      json={"from": "#лож", "into": "ложь"})
+        self.assertEqual((await resp.json())["videos"], 1)
+        self.assertEqual(self.db.video_tags(vid(1)), ["ложь"])
+        self.assertEqual(self.db.resolve_alias("лож"), "ложь")
+        # Слить два: второй исчезает, у роликов — первый.
+        resp = await self.client.post("/api/tags/merge", headers=AUTH, json={
+            "from": "конспирология_теория_заговора", "into": "конспирология"})
+        self.assertEqual(resp.status, 200)
+        resp = await self.client.get("/api/tags", headers=AUTH)
+        tags = {t["tag"] for t in (await resp.json())["tags"]}
+        self.assertEqual(tags, {"наука", "война", "конспирология", "ложь"})
+
+        resp = await self.client.delete("/api/tags/ложь", headers=AUTH)
+        self.assertEqual(resp.status, 409)                     # стоит у ролика
+        resp = await self.client.delete("/api/tags/наука", headers=AUTH)
+        self.assertEqual(resp.status, 200)
+        resp = await self.client.delete("/api/tags/нет_такого", headers=AUTH)
+        self.assertEqual(resp.status, 404)
+        resp = await self.client.post("/api/tags/merge", headers=AUTH,
+                                      json={"from": "война", "into": "война"})
+        self.assertEqual(resp.status, 400)
 
 
 if __name__ == "__main__":

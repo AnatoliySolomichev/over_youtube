@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS feed (
     added_at      REAL NOT NULL,                 -- когда появился у нас
     sort_at       REAL NOT NULL,                 -- место в ленте
     state         TEXT NOT NULL DEFAULT 'new',
-                  -- new | started | watched | dismissed | archived
+                  -- new | started | watched | dismissed | archived | someday
     position      REAL NOT NULL DEFAULT 0,       -- секунда, где остановился
     duration      INTEGER,
     state_at      REAL
@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS pc_cache (
 );
 """
 
-STATES = frozenset({"new", "started", "watched", "dismissed", "archived"})
+STATES = frozenset({"new", "started", "watched", "dismissed", "archived", "someday"})
 
 # Скачивание на ПК: сколько раз пробовать ролик, который не скачался, и через
 # сколько повторять. «later» — трансляция или премьера, которая ещё не
@@ -343,6 +343,54 @@ class Feed:
             )
         self.conn.commit()
         return self.get(video_id)
+
+    def to_someday(self, video_id: str, *, title: str = "",
+                   channel_id: str = "", channel_title: str = "",
+                   published_at: float | None = None,
+                   duration: int | None = None,
+                   is_short: bool = False) -> dict:
+        """«Посмотреть когда-нибудь»: ролик уходит из ленты в свой список,
+        а телефон скачивает его, чтобы смотреть без интернета. Годится и для
+        ролика не из ленты — например, из похожих."""
+        if not links.is_video_id(video_id):
+            raise ValueError(f"не похоже на id ролика: {video_id!r}")
+        now = time.time()
+        if self.get(video_id):
+            self.conn.execute(
+                """
+                UPDATE feed SET state = 'someday', state_at = ?,
+                    title = COALESCE(NULLIF(title, ''), ?),
+                    channel_title = COALESCE(NULLIF(channel_title, ''), ?),
+                    duration = COALESCE(duration, ?)
+                WHERE video_id = ?
+                """,
+                (now, title, channel_title, duration, video_id),
+            )
+        else:
+            self.conn.execute(
+                """
+                INSERT INTO feed(video_id, channel_id, channel_title, title,
+                                 published_at, is_short, source, added_at,
+                                 sort_at, state, duration, state_at)
+                VALUES(?, ?, ?, ?, ?, ?, 'manual', ?, ?, 'someday', ?, ?)
+                """,
+                (video_id, channel_id, channel_title, title, published_at or now,
+                 int(is_short), now, published_at or now, duration, now),
+            )
+        self.conn.commit()
+        return self.get(video_id)
+
+    def someday(self) -> list[dict]:
+        """«Посмотреть когда-нибудь» — сперва отложенное последним."""
+        rows = self.conn.execute(
+            """
+            SELECT f.*, p.status AS cache FROM feed f
+            LEFT JOIN pc_cache p ON p.video_id = f.video_id
+            WHERE f.state = 'someday'
+            ORDER BY f.state_at DESC, f.video_id
+            """
+        ).fetchall()
+        return [_item(r) for r in rows]
 
     def items(self, *, shorts: bool = True) -> list[dict]:
         """Лента сверху вниз: первым идёт самый свежий — он смотрится

@@ -360,6 +360,7 @@ class Hub:
                 "default_profile": self.cfg.download.default_profile,
             },
             pc_status=self.pc_status,
+            db=self.db,
         ).routes())
         return app
 
