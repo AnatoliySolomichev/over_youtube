@@ -33,18 +33,27 @@ class BackupReport:
     notes_synced: int = 0
 
 
+def _nearest_existing(path: Path) -> Path:
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
+
+
 def archive_available(cfg: Config) -> bool:
-    """Проверяет, что архивный диск именно смонтирован, а не что просто
-    существует пустая папка-точка монтирования."""
-    archive = cfg.storage.archive
-    if not archive.is_dir():
-        return False
-    # Если archive и его родитель на одном устройстве, диск не смонтирован —
-    # мы бы писали в системный раздел вместо внешнего.
+    """Проверяет, что архивный диск именно подключён.
+
+    Архив — папка на внешнем диске (например, /media/solo/<диск>/YouTube_archive)
+    или сама точка монтирования. Диск подключён, если эта папка — или ближайшая
+    существующая над ней, когда папки ещё нет, — лежит на другом разделе, чем
+    архив на ПК. Иначе мы бы писали в системный раздел вместо внешнего: в пустую
+    точку монтирования отключённого диска.
+    """
     try:
-        return archive.stat().st_dev != archive.parent.stat().st_dev
+        target = _nearest_existing(cfg.storage.archive).stat().st_dev
+        local = _nearest_existing(cfg.storage.buffer).stat().st_dev
     except OSError:
         return False
+    return target != local
 
 
 def _rsync(src: Path, dst: Path) -> None:

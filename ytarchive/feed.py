@@ -362,7 +362,7 @@ class Feed:
         return [_item(r) for r in rows]
 
     def set_state(self, video_id: str, state: str) -> dict | None:
-        """Просмотрено, не интересно или обратно в ленту (отмена).
+        """Просмотрено, «удалить» (dismissed) или обратно в ленту (отмена).
         None — такого ролика нет."""
         if state not in STATES:
             raise ValueError(
@@ -374,7 +374,25 @@ class Feed:
             (state, time.time(), video_id),
         )
         self.conn.commit()
-        return self.get(video_id) if cur.rowcount else None
+        if not cur.rowcount:
+            return None
+        if state == "dismissed":
+            self._drop_copies([video_id])
+        return self.get(video_id)
+
+    def _drop_copies(self, video_ids: list[str]) -> None:
+        """«Удалить» — значит и копию с ПК: решение уже принято (2026-12-20)."""
+        if not video_ids:
+            return
+        marks = ",".join("?" * len(video_ids))
+        cur = self.conn.execute(
+            f"UPDATE pc_cache SET status = 'delete', updated_at = ? "
+            f"WHERE status = 'cached' AND video_id IN ({marks})",
+            (time.time(), *video_ids),
+        )
+        self.conn.commit()
+        if cur.rowcount:
+            self._deletions.set()
 
     def set_position(self, video_id: str, position: float,
                      duration: int | None = None) -> dict | None:
@@ -449,12 +467,18 @@ class Feed:
         if item is None:
             raise NotFound("этого ролика нет в ленте")
         op = "<=" if inclusive else "<"
+        ids = [r["video_id"] for r in self.conn.execute(
+            f"SELECT video_id FROM feed WHERE state IN {_ACTIVE} AND sort_at {op} ?",
+            (item["sort_at"],),
+        )]
         cur = self.conn.execute(
             f"UPDATE feed SET state = ?, state_at = ? "
             f"WHERE state IN {_ACTIVE} AND sort_at {op} ?",
             (state, time.time(), item["sort_at"]),
         )
         self.conn.commit()
+        if state == "dismissed":
+            self._drop_copies(ids)
         return cur.rowcount
 
     # --- импорт -------------------------------------------------------

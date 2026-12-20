@@ -279,6 +279,16 @@ class PcCacheTest(unittest.TestCase):
         self.assertEqual(self.feed.cache_deletions(), [])
         self.assertEqual(self.feed.cached_items(), [])
 
+    def test_delete_mark_drops_pc_copy(self):
+        for n in (1, 3, 4):
+            self.feed.record_cache(vid(n), "cached", size=100, path=f"{n}.mp4")
+        self.feed.set_state(vid(1), "watched")            # просмотренное ждёт решения
+        self.feed.set_state(vid(3), "dismissed")          # «Удалить» — копию сразу
+        self.assertEqual([d["video_id"] for d in self.feed.cache_deletions()], [vid(3)])
+        self.feed.mark_older(vid(4), state="dismissed", inclusive=True)
+        self.assertEqual({d["video_id"] for d in self.feed.cache_deletions()}, {vid(3), vid(4)})
+        self.assertEqual(self.feed.get(vid(1))["cache"], "cached")
+
     def test_cached_items_undecided_first(self):
         for n in (1, 3, 4):
             self.feed.record_cache(vid(n), "cached", size=n * 100)
