@@ -45,6 +45,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -54,9 +56,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,8 +87,10 @@ import kotlinx.coroutines.delay
 private val SPEEDS = listOf(1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 3.5f, 4f)
 
 @Composable
-fun PlayerScreen(onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
+fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
     val state by PlayerController.state.collectAsStateWithLifecycle()
+    var relatedFor by remember { mutableStateOf<FeedItem?>(null) }
+    var somedayFor by remember { mutableStateOf<FeedItem?>(null) }
     val context = LocalContext.current
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val vertical = (state.videoAspect ?: (16f / 9f)) < 1f
@@ -135,8 +141,19 @@ fun PlayerScreen(onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
         }
     }
 
+    // Пропущенная реклама: плашка на несколько секунд, с «Вернуть».
+    state.skipped?.let { skipped ->
+        LaunchedEffect(skipped) {
+            delay(7_000)
+            PlayerController.clearSkipped(skipped)
+        }
+    }
+
     if (fullscreen) {
-        VideoView(Modifier.fillMaxSize().background(Color.Black), fullscreen = true) { fullscreen = it }
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            VideoView(Modifier.fillMaxSize(), fullscreen = true) { fullscreen = it }
+            SkipNotice(state.skipped, Modifier.align(Alignment.TopEnd).padding(16.dp))
+        }
         return
     }
 
@@ -168,12 +185,18 @@ fun PlayerScreen(onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (item != null) {
+                    val from = when (state.source) {
+                        PlayerController.Source.PC -> " · с ПК по Wi-Fi"
+                        PlayerController.Source.PHONE -> " · скачан на телефон"
+                        else -> ""
+                    }
                     Text(
-                        item.channelTitle.orEmpty() + if (state.fromPc) " · с ПК по Wi-Fi" else "",
+                        item.channelTitle.orEmpty() + from,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                SkipNotice(state.skipped, Modifier.padding(top = 6.dp))
                 state.error?.let {
                     Spacer(Modifier.height(6.dp))
                     Text("Не открылся $it", style = MaterialTheme.typography.bodySmall,
@@ -204,7 +227,7 @@ fun PlayerScreen(onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
                 OutlinedButton(onClick = { PlayerController.markAndNext("watched") }, enabled = item != null,
                     contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Просмотрено →") }
                 OutlinedButton(onClick = { PlayerController.markAndNext("dismissed") }, enabled = item != null,
-                    contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Не интересно →") }
+                    contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Удалить →") }
                 OutlinedButton(onClick = { item?.let(onArchive) }, enabled = item != null,
                     contentPadding = PaddingValues(horizontal = 12.dp)) { Text("В архив…") }
                 OutlinedButton(
@@ -218,19 +241,78 @@ fun PlayerScreen(onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
                 ) { Text("Открыть в YouTube") }
             }
 
-            if (state.upNext.isNotEmpty()) {
-                Text(
-                    "Дальше · ${state.upNext.size}",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp),
-                )
+            // «Дальше» — очередь ленты; «Похожие» — что YouTube советует к этому
+            // ролику (не лично: без аккаунта он нашей истории не знает).
+            var tab by rememberSaveable { mutableIntStateOf(0) }
+            PrimaryTabRow(selectedTabIndex = tab, modifier = Modifier.padding(top = 6.dp)) {
+                Tab(selected = tab == 0, onClick = { tab = 0 },
+                    text = { Text("Дальше · ${state.upNext.size}") })
+                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Похожие") })
+            }
+            if (tab == 1) {
+                // Ролик с ПК или из файла — похожие надо спросить у YouTube отдельно.
+                LaunchedEffect(item?.videoId) { if (state.related.isEmpty()) PlayerController.loadRelated() }
             }
             LazyColumn(Modifier.fillMaxSize()) {
-                items(state.upNext, key = { it.videoId }) { next ->
-                    UpNextRow(next) { PlayerController.jumpTo(next) }
+                if (tab == 0) {
+                    items(state.upNext, key = { it.videoId }) { next ->
+                        UpNextRow(next) { PlayerController.jumpTo(next) }
+                    }
+                } else {
+                    if (state.relatedLoading) item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp)) }
+                    if (!state.relatedLoading && state.related.isEmpty()) item {
+                        Text("Похожих нет", style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp))
+                    }
+                    items(state.related, key = { "related-" + it.videoId }) { other ->
+                        UpNextRow(other) { relatedFor = other }
+                    }
                 }
             }
+        }
+    }
+
+    relatedFor?.let { other ->
+        ItemMenu(
+            item = other,
+            onDismiss = { relatedFor = null },
+            onPlay = {
+                vm.watchNow(other)
+                PlayerController.playNow(context, other)
+            },
+            onAddToFeed = { vm.addToFeed(other) },
+            onSomeday = { somedayFor = other },
+            onArchive = { onArchive(other) },
+            onOpen = { openInYouTube(context, other) },
+            onShare = { shareVideo(context, other) },
+        )
+    }
+    somedayFor?.let { other ->
+        SomedayDialog(
+            item = other,
+            onDismiss = { somedayFor = null },
+            onConfirm = { quality -> vm.toSomeday(other, quality); somedayFor = null },
+        )
+    }
+}
+
+/** «Пропущена реклама 0:45–1:30 · Вернуть». */
+@Composable
+private fun SkipNotice(skipped: PlayerController.Skipped?, modifier: Modifier = Modifier) {
+    skipped ?: return
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = RoundedCornerShape(8.dp),
+        modifier = modifier,
+    ) {
+        Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Пропущена реклама ${clock(skipped.segment.startMs / 1000.0)}–${clock(skipped.segment.endMs / 1000.0)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            TextButton(onClick = { PlayerController.undoSkip() }) { Text("Вернуть") }
         }
     }
 }
@@ -376,12 +458,17 @@ private fun UpNextRow(item: FeedItem, onClick: () -> Unit) {
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AsyncImage(
-            model = item.thumbnail.ifEmpty { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" },
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.width(96.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(6.dp)),
-        )
+        Box {
+            AsyncImage(
+                model = item.thumbnail.ifEmpty { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" },
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.width(96.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(6.dp)),
+            )
+            item.duration?.takeIf { it > 0 }?.let {
+                Tag(clock(it.toDouble()), Modifier.align(Alignment.BottomEnd).padding(3.dp))
+            }
+        }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(item.title.orEmpty(), style = MaterialTheme.typography.bodyMedium, maxLines = 2,

@@ -33,8 +33,8 @@ android {
         applicationId = "io.github.anatoliysolomichev.overyoutube"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.4"
+        versionCode = 5
+        versionName = "0.5"
 
         buildConfigField("String", "SERVER_URL", "\"${localProp("overyoutube.server").trimEnd('/')}\"")
         buildConfigField("String", "API_TOKEN", "\"${localProp("overyoutube.token")}\"")
@@ -111,6 +111,8 @@ dependencies {
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media3.ui)
     coreLibraryDesugaring(libs.desugar.jdk.libs)
+    // «Посмотреть когда-нибудь»: скачивание на телефон в фоне, только по Wi-Fi.
+    implementation(libs.androidx.work.runtime.ktx)
 
     testImplementation(libs.junit)
 }

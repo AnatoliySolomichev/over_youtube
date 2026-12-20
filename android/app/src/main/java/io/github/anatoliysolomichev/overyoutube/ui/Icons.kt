@@ -91,6 +91,28 @@ object Icons {
         moveTo(12f, 8f); lineTo(12f, 12f); lineTo(14.5f, 13.5f)
     }
 
+    /** Стрелка вниз в лоток — «Посмотреть когда-нибудь», скачанное на телефон. */
+    val Download = icon("download") {
+        moveTo(12f, 4f); lineTo(12f, 15f)
+        moveTo(7.5f, 10.5f); lineTo(12f, 15f); lineTo(16.5f, 10.5f)
+        moveTo(5f, 19.5f); lineTo(19f, 19.5f)
+    }
+
+    /** Три точки — меню. */
+    val More = icon("more") {
+        moveTo(12f, 5.5f); lineTo(12f, 5.51f)
+        moveTo(12f, 12f); lineTo(12f, 12.01f)
+        moveTo(12f, 18.5f); lineTo(12f, 18.51f)
+    }
+
+    /** Решётка — теги. */
+    val Tag = icon("tag") {
+        moveTo(9.5f, 4.5f); lineTo(7.5f, 19.5f)
+        moveTo(16.5f, 4.5f); lineTo(14.5f, 19.5f)
+        moveTo(4.5f, 9f); lineTo(19.5f, 9f)
+        moveTo(4f, 15f); lineTo(19f, 15f)
+    }
+
     val Share = icon("share") {
         moveTo(12f, 15f); lineTo(12f, 4f)
         moveTo(8f, 8f); lineTo(12f, 4f); lineTo(16f, 8f)

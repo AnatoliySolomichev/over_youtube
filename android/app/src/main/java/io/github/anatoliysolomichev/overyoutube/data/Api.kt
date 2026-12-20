@@ -13,6 +13,7 @@ import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import retrofit2.create
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.Path
@@ -28,7 +29,7 @@ data class FeedItem(
     @SerialName("published_at") val publishedAt: Double? = null,
     @SerialName("added_at") val addedAt: Double = 0.0,
     @SerialName("sort_at") val sortAt: Double = 0.0,
-    /** new | started | watched | dismissed | archived */
+    /** new | started | watched | dismissed («Удалить») | archived | someday */
     val state: String = "new",
     /** Когда состояние менялось последний раз: для истории — когда посмотрел. */
     @SerialName("state_at") val stateAt: Double? = null,
@@ -71,8 +72,15 @@ data class CacheResponse(
 @Serializable
 data class HistoryResponse(val items: List<FeedItem> = emptyList())
 
+/** title и прочее — для ролика не из ленты (из похожих): сервер его заведёт. */
 @Serializable
-data class ArchiveBody(val comment: String, val profile: String? = null)
+data class ArchiveBody(
+    val comment: String,
+    val profile: String? = null,
+    val title: String? = null,
+    @SerialName("channel_title") val channelTitle: String? = null,
+    val duration: Int? = null,
+)
 
 @Serializable
 data class Meta(
@@ -107,8 +115,45 @@ data class MarkOlderBody(
 @Serializable
 data class MarkedResponse(val marked: Int = 0)
 
+/** Ролик по ссылке («Поделиться») или из похожих — тогда со всем, что о нём известно. */
 @Serializable
-data class AddBody(val url: String? = null, val title: String? = null)
+data class AddBody(
+    val url: String? = null,
+    val title: String? = null,
+    @SerialName("video_id") val videoId: String? = null,
+    @SerialName("channel_title") val channelTitle: String? = null,
+    val duration: Int? = null,
+    @SerialName("is_short") val isShort: Boolean? = null,
+) {
+    companion object {
+        fun of(item: FeedItem) = AddBody(
+            videoId = item.videoId, title = item.title, channelTitle = item.channelTitle,
+            duration = item.duration, isShort = item.isShort,
+        )
+    }
+}
+
+@Serializable
+data class ListResponse(val items: List<FeedItem> = emptyList())
+
+@Serializable
+data class TagInfo(val tag: String, val uses: Int = 0)
+
+@Serializable
+data class TagPair(val a: String, val b: String)
+
+/** Реестр тегов: сперва частые; similar — пары, которые, возможно, стоит слить. */
+@Serializable
+data class TagsResponse(val tags: List<TagInfo> = emptyList(), val similar: List<TagPair> = emptyList())
+
+@Serializable
+data class TagsAddBody(val text: String)
+
+@Serializable
+data class MergeBody(val from: String, val into: String)
+
+@Serializable
+data class MergeResponse(val videos: Int = 0)
 
 @Serializable
 data class RefreshResponse(val started: Boolean = false)
@@ -147,6 +192,24 @@ interface FeedApi {
     @GET("api/history")
     suspend fun history(@Query("limit") limit: Int = 150): HistoryResponse
 
+    @GET("api/someday")
+    suspend fun someday(): ListResponse
+
+    @POST("api/someday")
+    suspend fun toSomeday(@Body body: AddBody): FeedItem
+
+    @GET("api/tags")
+    suspend fun tags(): TagsResponse
+
+    @POST("api/tags")
+    suspend fun addTags(@Body body: TagsAddBody)
+
+    @POST("api/tags/merge")
+    suspend fun mergeTags(@Body body: MergeBody): MergeResponse
+
+    @DELETE("api/tags/{tag}")
+    suspend fun deleteTag(@Path("tag") tag: String)
+
     @GET("api/meta")
     suspend fun meta(): Meta
 }
@@ -177,11 +240,16 @@ object Api {
             .create()
     }
 
+    /** {"error": "…"} из ответа сервера. */
+    private fun errorText(body: String): String? =
+        runCatching { json.decodeFromString<Map<String, String>>(body)["error"] }.getOrNull()
+
     /** Ошибка запроса — человеческими словами для всплывающего сообщения. */
     fun describe(error: Throwable): String = when (error) {
         is HttpException -> when (error.code()) {
             401 -> "Сервер не принял токен — пересобери приложение с верным токеном"
-            404 -> "Этого ролика на сервере уже нет"
+            404 -> "На сервере такого уже нет"
+            409 -> error.response()?.errorBody()?.string()?.let(::errorText) ?: "Так нельзя"
             429 -> "Слишком много запросов, попробуй через минуту"
             in 500..599 -> "Сервер не отвечает (${error.code()})"
             else -> "Сервер ответил ошибкой ${error.code()}"

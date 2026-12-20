@@ -25,6 +25,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -78,6 +80,8 @@ fun FeedScreen(
     onOpenPc: () -> Unit = {},
     onOpenPlayer: () -> Unit = {},
     onOpenHistory: () -> Unit = {},
+    onOpenSomeday: () -> Unit = {},
+    onOpenTags: () -> Unit = {},
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -87,6 +91,8 @@ fun FeedScreen(
     var menuFor by remember { mutableStateOf<FeedItem?>(null) }
     var confirmOlder by remember { mutableStateOf<FeedItem?>(null) }
     var archiveFor by remember { mutableStateOf<FeedItem?>(null) }
+    var somedayFor by remember { mutableStateOf<FeedItem?>(null) }
+    var overflow by remember { mutableStateOf(false) }
 
     // Свежая лента при каждом возвращении в приложение.
     LifecycleResumeEffect(Unit) {
@@ -116,10 +122,16 @@ fun FeedScreen(
                 when (event) {
                     is FeedViewModel.Event.Marked -> {
                         // 10 секунд: четырёх не хватает, если смахиваешь несколько подряд.
-                        val label = if (event.state == "watched") "Просмотрено" else "Не интересно"
+                        val watched = event.state == "watched"
+                        val onPc = event.item.cache == "cached"
                         val result = snackbar.showSnackbar(
-                            // Копия на ПК сама не удаляется — напоминаем, что ждёт решения.
-                            message = if (event.item.cache == "cached") "$label · копия на ПК ждёт решения" else label,
+                            // Просмотренное на ПК ждёт решения, удалённое стирается и с ПК.
+                            message = when {
+                                watched && onPc -> "Просмотрено · копия на ПК ждёт решения"
+                                watched -> "Просмотрено"
+                                onPc -> "Удалено · и копия с ПК"
+                                else -> "Удалено"
+                            },
                             actionLabel = "Отменить",
                             duration = SnackbarDuration.Long,
                         )
@@ -170,16 +182,34 @@ fun FeedScreen(
                     }
                 },
                 actions = {
-                    state.pc?.let { pc ->
+                    // Лента на ПК больше не качается: кнопка — пока там что-то лежит.
+                    state.pc?.takeIf { it.count > 0 }?.let { pc ->
                         TextButton(onClick = onOpenPc) {
                             Text(if (pc.undecided > 0) "ПК · ${pc.undecided}" else "ПК")
                         }
                     }
+                    IconButton(onClick = onOpenSomeday) {
+                        Icon(Icons.Download, contentDescription = "Посмотреть когда-нибудь")
+                    }
                     IconButton(onClick = onOpenHistory) {
                         Icon(Icons.History, contentDescription = "История")
                     }
-                    IconButton(onClick = { vm.load(pulled = true) }) {
-                        Icon(Icons.Refresh, contentDescription = "Обновить")
+                    Box {
+                        IconButton(onClick = { overflow = true }) {
+                            Icon(Icons.More, contentDescription = "Ещё")
+                        }
+                        DropdownMenu(expanded = overflow, onDismissRequest = { overflow = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Обновить ленту") },
+                                leadingIcon = { Icon(Icons.Refresh, contentDescription = null) },
+                                onClick = { overflow = false; vm.load(pulled = true) },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Теги") },
+                                leadingIcon = { Icon(Icons.Tag, contentDescription = null) },
+                                onClick = { overflow = false; onOpenTags() },
+                            )
+                        }
                     }
                 },
             )
@@ -238,6 +268,7 @@ fun FeedScreen(
             onShare = { shareVideo(context, item) },
             onArchive = { vm.prepareArchive(); archiveFor = item },
             onDeletePc = if (item.cache == "cached") ({ vm.deleteFromPc(item) }) else null,
+            onSomeday = { somedayFor = item },
             onMark = { vm.mark(item, it) },
             onMove = { vm.move(item, it) },
             onMarkOlder = { confirmOlder = item },
@@ -249,8 +280,17 @@ fun FeedScreen(
             item = item,
             profiles = state.meta.profiles,
             defaultProfile = state.meta.defaultProfile,
+            knownTags = state.tags.orEmpty(),
             onDismiss = { archiveFor = null },
             onConfirm = { comment, profile -> vm.archive(item, comment, profile); archiveFor = null },
+        )
+    }
+
+    somedayFor?.let { item ->
+        SomedayDialog(
+            item = item,
+            onDismiss = { somedayFor = null },
+            onConfirm = { quality -> vm.toSomeday(item, quality); somedayFor = null },
         )
     }
 
@@ -310,7 +350,7 @@ private fun SwipeToMark(
                 SwipeToDismissBoxValue.StartToEnd ->
                     SwipeHint(Color(0xFF2E7D32), Icons.Check, "Просмотрено", Alignment.CenterStart)
                 SwipeToDismissBoxValue.EndToStart ->
-                    SwipeHint(Color(0xFF5F6368), Icons.Close, "Не интересно", Alignment.CenterEnd)
+                    SwipeHint(Color(0xFF5F6368), Icons.Close, "Удалить", Alignment.CenterEnd)
                 SwipeToDismissBoxValue.Settled -> Unit
             }
         },
@@ -462,6 +502,10 @@ internal fun ItemMenu(
     onPlay: (() -> Unit)? = null,
     /** История: снова непросмотренный, в ленту. */
     onRestore: (() -> Unit)? = null,
+    /** «Посмотреть когда-нибудь…» — скачать на телефон. */
+    onSomeday: (() -> Unit)? = null,
+    /** Похожие: поставить в ленту наверх. */
+    onAddToFeed: (() -> Unit)? = null,
     // Пункты ленты; на экране «На ПК» их нет.
     onMark: ((String) -> Unit)? = null,
     onMove: ((Int?) -> Unit)? = null,
@@ -483,6 +527,8 @@ internal fun ItemMenu(
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
             )
             if (onPlay != null) MenuEntry(Icons.Play, "Смотреть", then(onPlay))
+            if (onAddToFeed != null) MenuEntry(Icons.ArrowUp, "В ленту наверх", then(onAddToFeed))
+            if (onSomeday != null) MenuEntry(Icons.Download, "Посмотреть когда-нибудь…", then(onSomeday))
             MenuEntry(Icons.Play, "Открыть в YouTube", then(onOpen))
             if (onMove != null) {
                 MenuEntry(Icons.ArrowUp, "Отложить в самый верх", then { onMove(null) })
@@ -505,7 +551,7 @@ internal fun ItemMenu(
             if (onRestore != null) MenuEntry(Icons.ArrowUp, "Вернуть в ленту", then(onRestore))
             if (onMark != null) {
                 MenuEntry(Icons.Check, "Просмотрено", then { onMark("watched") })
-                MenuEntry(Icons.Close, "Не интересно", then { onMark("dismissed") })
+                MenuEntry(Icons.Close, "Удалить", then { onMark("dismissed") })
             }
             if (onMarkOlder != null) {
                 MenuEntry(Icons.Check, "Отметить просмотренным всё ниже", then(onMarkOlder))

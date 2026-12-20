@@ -1,15 +1,18 @@
 package io.github.anatoliysolomichev.overyoutube.youtube
 
+import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import java.util.Locale
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeStreamLinkHandlerFactory
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.VideoStream
 
@@ -22,6 +25,8 @@ data class Playable(
     /** null — только звук. */
     val video: VideoStream?,
     val audio: AudioStream,
+    /** Похожие со страницы ролика — тем же запросом, без лишних. */
+    val related: List<FeedItem> = emptyList(),
 )
 
 /** Ролик не сыграть своим плеером — объяснение для человека. */
@@ -64,8 +69,32 @@ object YouTube {
         if (video == null && !audioOnly && info.videoOnlyStreams.isNotEmpty()) {
             throw NotPlayable("Не нашлось видеопотока, который умеет плеер")
         }
-        return Playable(videoId, info.name, info.uploaderName, info.duration, video, audio)
+        return Playable(videoId, info.name, info.uploaderName, info.duration, video, audio, related(info))
     }
+
+    /** Похожие ролики: без входа в аккаунт YouTube они не личные — по самому
+     *  ролику, а не по нашей истории. Ходит в сеть. */
+    fun related(videoId: String): List<FeedItem> {
+        init()
+        return related(StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId"))
+    }
+
+    private fun related(info: StreamInfo): List<FeedItem> = info.relatedItems
+        .filterIsInstance<StreamInfoItem>()
+        .filter { it.streamType != StreamType.LIVE_STREAM && it.streamType != StreamType.AUDIO_LIVE_STREAM }
+        .mapNotNull { item ->
+            val id = runCatching { YoutubeStreamLinkHandlerFactory.getInstance().getId(item.url) }
+                .getOrNull() ?: return@mapNotNull null
+            FeedItem(
+                videoId = id,
+                title = item.name,
+                channelTitle = item.uploaderName,
+                duration = item.duration.takeIf { it > 0 }?.toInt(),
+                isShort = item.isShortFormContent,
+                source = "related",
+            )
+        }
+        .distinctBy { it.videoId }
 
     /** Высота из подписи качества: «720p60» → 720. */
     internal fun heightOf(stream: VideoStream): Int =

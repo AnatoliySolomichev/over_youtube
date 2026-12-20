@@ -18,9 +18,11 @@ import io.github.anatoliysolomichev.overyoutube.data.Api
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.data.PositionBody
 import io.github.anatoliysolomichev.overyoutube.data.StateBody
+import io.github.anatoliysolomichev.overyoutube.someday.Someday
 import io.github.anatoliysolomichev.overyoutube.youtube.NotPlayable
 import io.github.anatoliysolomichev.overyoutube.youtube.YouTube
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -52,9 +54,12 @@ import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
  * в плейлист плеера, чтобы переход был без паузы. Ссылки YouTube живут
  * несколько часов, поэтому дальше одного ролика вперёд не готовим.
  *
- * Ролик, который уже лежит на домашнем ПК, дома берётся оттуда по Wi-Fi
- * (PcLink): без запросов к YouTube и без его проверки «не робот». Не вышло —
- * тот же ролик с YouTube, с того же места.
+ * Откуда брать ролик: скачанный на телефон («Когда-нибудь») — из файла;
+ * лежащий на домашнем ПК — дома оттуда по Wi-Fi (PcLink): без запросов
+ * к YouTube и без его проверки «не робот»; иначе — с YouTube. Не вышло —
+ * тот же ролик следующим способом, с того же места.
+ *
+ * Рекламу, вшитую в видео, пропускает по разметке SponsorBlock.
  */
 @OptIn(UnstableApi::class)
 object PlayerController {
@@ -73,11 +78,20 @@ object PlayerController {
         /** Таймер сна: когда остановиться (мс от эпохи) или «в конце ролика». */
         val sleepAt: Long? = null,
         val sleepAtEnd: Boolean = false,
-        /** Текущий ролик идёт с домашнего ПК, а не с YouTube. */
-        val fromPc: Boolean = false,
+        /** Откуда идёт текущий ролик. */
+        val source: Source? = null,
         /** Ширина к высоте у видео; меньше 1 — вертикальное (Shorts). */
         val videoAspect: Float? = null,
+        /** Похожие на текущий ролик (YouTube, не личные). */
+        val related: List<FeedItem> = emptyList(),
+        val relatedLoading: Boolean = false,
+        /** Только что пропущенная реклама — с кнопкой «Вернуть». */
+        val skipped: Skipped? = null,
     )
+
+    enum class Source { YOUTUBE, PC, PHONE }
+
+    data class Skipped(val videoId: String, val segment: SponsorBlock.Segment, val atMs: Long)
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
@@ -96,9 +110,18 @@ object PlayerController {
     private val inPlayer = mutableSetOf<String>()
     private val marked = mutableSetOf<String>()
     private val retried = mutableSetOf<String>()
-    /** Какие ролики в плеере взяты с ПК, и какие с ПК не сыграли. */
-    private val pcSourced = mutableSetOf<String>()
-    private val pcFailed = mutableSetOf<String>()
+    /** Откуда взят каждый ролик в плеере, и какие способы у ролика не сработали. */
+    private val sourceOf = mutableMapOf<String, Source>()
+    private val failedSources = mutableMapOf<String, MutableSet<Source>>()
+    /** Похожие и разметка рекламы — по id ролика. */
+    private val related = mutableMapOf<String, List<FeedItem>>()
+    private val segments = ConcurrentHashMap<String, List<SponsorBlock.Segment>>()
+    /** Отрезки, которые после «Вернуть» решено смотреть. */
+    private val allowed = mutableSetOf<String>()
+    /** Где плеер был при прошлой проверке рекламы: пропуск — только когда
+     *  ролик сам дошёл до начала отрезка, а не когда туда перемотали. */
+    private var lastPosMs = -1L
+    private var sponsorJob: Job? = null
     private var loadJob: Job? = null
     private var prefetchJob: Job? = null
     /** Какой ролик сейчас готовится заранее — чтобы не просить YouTube дважды. */
@@ -144,7 +167,7 @@ object PlayerController {
         index = startAt
         inPlayer.clear()
         retried.clear()
-        pcFailed.clear()
+        failedSources.clear()
         exo.stop()
         exo.clearMediaItems()
         _state.update { it.copy(error = null) }
@@ -168,7 +191,51 @@ object PlayerController {
 
     fun jumpTo(item: FeedItem) = jumpTo(queue.indexOfFirst { it.videoId == item.videoId })
 
-    /** «Просмотрено» или «не интересно» — и к следующему. */
+    /** Ролик из похожих — сейчас же; очередь ленты продолжится после него. */
+    fun playNow(context: Context, item: FeedItem) {
+        if (queue.isEmpty()) {
+            play(context, listOf(item))
+            return
+        }
+        reportPosition()
+        queue = queue.take(index + 1) + item + queue.drop(index + 1).filterNot { it.videoId == item.videoId }
+        jumpTo(index + 1)
+    }
+
+    /** Похожие для ролика, который играет не с YouTube (с ПК или из файла):
+     *  их приходится спросить отдельно. Ходит в YouTube — только по просьбе. */
+    fun loadRelated() {
+        val item = queue.getOrNull(index) ?: return
+        if (related[item.videoId]?.isNotEmpty() == true || _state.value.relatedLoading) return
+        _state.update { it.copy(relatedLoading = true) }
+        scope.launch {
+            val list = withContext(Dispatchers.IO) {
+                runCatching { YouTube.related(item.videoId) }
+                    .onFailure { Log.w(TAG, "похожие не загрузились: ${it.message}") }
+                    .getOrDefault(emptyList())
+            }
+            related[item.videoId] = list
+            _state.update { it.copy(relatedLoading = false) }
+            publish()
+        }
+    }
+
+    /** «Вернуть» после пропуска рекламы: назад к началу отрезка, и он больше
+     *  не пропускается. */
+    fun undoSkip() {
+        val skipped = _state.value.skipped ?: return
+        allowed += skipped.segment.uuid
+        val exo = player
+        if (exo != null && exo.currentMediaItem?.mediaId == skipped.videoId) {
+            exo.seekTo(skipped.segment.startMs)
+        }
+        _state.update { it.copy(skipped = null) }
+    }
+
+    fun clearSkipped(skipped: Skipped) {
+        _state.update { if (it.skipped == skipped) it.copy(skipped = null) else it }
+    }
+    /** «Просмотрено» или «Удалить» — и к следующему. */
     fun markAndNext(state: String) {
         val item = queue.getOrNull(index) ?: return
         mark(item, state)
@@ -236,24 +303,66 @@ object PlayerController {
 
     // --- загрузка роликов ---------------------------------------------------
 
-    private class Built(val source: MediaSource, val fromPc: Boolean)
+    private class Built(val source: MediaSource, val kind: Source, val related: List<FeedItem>? = null)
 
     private suspend fun buildSource(item: FeedItem): Built {
+        val failed = failedSources[item.videoId].orEmpty().toSet()
         // Ролик уже на ПК, а мы дома — берём оттуда.
-        val tryPc = item.cache == "cached" && item.videoId !in pcFailed
+        val tryPc = item.cache == "cached" && Source.PC !in failed
         return withContext(Dispatchers.IO) {
+            // Скачан на телефон — из файла, без сети вовсе.
+            if (Source.PHONE !in failed) {
+                Someday.files(app, item.videoId)?.let { (video, audio) ->
+                    return@withContext Built(Sources.localSource(video, audio, item), Source.PHONE)
+                }
+            }
             if (tryPc) {
                 PcLink.mediaUrl(app, item.videoId)?.let { url ->
-                    return@withContext Built(Sources.pcSource(url, item), fromPc = true)
+                    return@withContext Built(Sources.pcSource(url, item), Source.PC)
                 }
             }
             val playable = YouTube.resolve(item.videoId)
-            Built(Sources.mediaSource(playable, item.thumbnail.ifEmpty { null }), fromPc = false)
+            Built(
+                Sources.mediaSource(playable, item.thumbnail.ifEmpty { null }),
+                Source.YOUTUBE,
+                related = playable.related,
+            )
         }
     }
 
     private fun noteSource(item: FeedItem, built: Built) {
-        if (built.fromPc) pcSourced += item.videoId else pcSourced -= item.videoId
+        sourceOf[item.videoId] = built.kind
+        built.related?.let { related[item.videoId] = it }
+        fetchSegments(item.videoId)
+    }
+
+    /** Разметка рекламы: у скачанного — из файла, иначе у SponsorBlock. */
+    private fun fetchSegments(videoId: String) {
+        if (segments.containsKey(videoId)) return
+        Someday.segments(app, videoId)?.let {
+            segments[videoId] = it
+            return
+        }
+        segments[videoId] = emptyList()
+        scope.launch(Dispatchers.IO) { segments[videoId] = SponsorBlock.segments(videoId) }
+    }
+
+    /** Дошли до начала рекламного отрезка — прыжок в его конец. */
+    private fun checkSponsor() {
+        val exo = player ?: return
+        val id = exo.currentMediaItem?.mediaId ?: return
+        val pos = exo.currentPosition
+        val last = if (lastPosMs < 0) pos - 1 else lastPosMs
+        lastPosMs = pos
+        val duration = exo.duration.takeIf { it != C.TIME_UNSET }
+        val segment = segments[id].orEmpty().firstOrNull {
+            it.uuid !in allowed && last < it.startMs + 1 && pos >= it.startMs && pos < it.endMs &&
+                SponsorBlock.fits(it, duration)
+        } ?: return
+        Log.i(TAG, "пропускаю рекламу в $id: ${segment.startMs}–${segment.endMs}")
+        exo.seekTo(segment.endMs)
+        lastPosMs = segment.endMs
+        _state.update { it.copy(skipped = Skipped(id, segment, System.currentTimeMillis())) }
     }
 
     private fun resumeMs(item: FeedItem): Long {
@@ -339,7 +448,7 @@ object PlayerController {
         val at = index
         val list = queue
         val next = (at + 1 until list.size).firstOrNull {
-            list[it].cache == "cached" && list[it].videoId !in pcFailed
+            list[it].cache == "cached" && Source.PC !in failedSources[list[it].videoId].orEmpty()
         } ?: return
         scope.launch {
             val home = withContext(Dispatchers.IO) { PcLink.isHome(app) }
@@ -408,7 +517,8 @@ object PlayerController {
                 upNext = queue.drop(index + 1).take(30),
                 loading = loading,
                 isPlaying = player?.isPlaying == true,
-                fromPc = current != null && current.videoId in pcSourced,
+                source = current?.let { c -> sourceOf[c.videoId] },
+                related = current?.let { c -> related[c.videoId] }.orEmpty(),
             )
         }
     }
@@ -424,6 +534,7 @@ object PlayerController {
                 markWatched(previous)
             }
             index = newIndex
+            lastPosMs = -1
             if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                 resumeMs(queue[index]).takeIf { it > 0 }?.let { player?.seekTo(it) }
             }
@@ -459,6 +570,15 @@ object PlayerController {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             publish()
+            sponsorJob?.cancel()
+            if (isPlaying) {
+                sponsorJob = scope.launch {
+                    while (isActive) {
+                        checkSponsor()
+                        delay(250)
+                    }
+                }
+            }
             reportJob?.cancel()
             if (isPlaying) {
                 reportJob = scope.launch {
@@ -474,13 +594,15 @@ object PlayerController {
 
         override fun onPlayerError(error: PlaybackException) {
             val item = queue.getOrNull(index) ?: return
-            // С ПК не играет — уснул, ушли из дома, копию как раз стёрли. Тот же
-            // ролик с YouTube, с того же места; попытку YouTube это не тратит.
-            if (item.videoId in pcSourced) {
-                Log.w(TAG, "с ПК не играет, беру с YouTube: ${error.errorCodeName}")
-                pcFailed += item.videoId
-                pcSourced -= item.videoId
-                PcLink.forget()
+            // С ПК не играет — уснул, ушли из дома, копию как раз стёрли; файл
+            // на телефоне испорчен. Тот же ролик следующим способом, с того же
+            // места; попытку YouTube это не тратит.
+            val kind = sourceOf[item.videoId]
+            if (kind == Source.PC || kind == Source.PHONE) {
+                Log.w(TAG, "$kind не играет, беру иначе: ${error.errorCodeName}")
+                failedSources.getOrPut(item.videoId) { mutableSetOf() } += kind
+                sourceOf -= item.videoId
+                if (kind == Source.PC) PcLink.forget()
                 load(index, keepPositionMs = player?.currentPosition ?: 0)
                 return
             }
@@ -496,6 +618,19 @@ object PlayerController {
 
         override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
             _state.update { it.copy(speed = playbackParameters.speed) }
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            // Перемотали сами — в рекламу, значит, хотят её видеть.
+            if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+            ) {
+                lastPosMs = newPosition.positionMs
+            }
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {

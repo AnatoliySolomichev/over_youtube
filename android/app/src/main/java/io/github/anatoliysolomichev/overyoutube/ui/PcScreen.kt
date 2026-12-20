@@ -141,6 +141,7 @@ fun PcScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Unit) {
             item = item,
             profiles = state.meta.profiles,
             defaultProfile = state.meta.defaultProfile,
+            knownTags = state.tags.orEmpty(),
             onDismiss = { archiveFor = null },
             onConfirm = { comment, profile -> vm.archive(item, comment, profile); archiveFor = null },
         )
@@ -220,7 +221,7 @@ private fun SwipeToDelete(onDelete: () -> Unit, content: @Composable () -> Unit)
 private fun pcNote(item: FeedItem): String {
     val state = when (item.state) {
         "watched" -> "просмотрено"
-        "dismissed" -> "не интересно"
+        "dismissed" -> "удалено"
         "archived" -> "в архиве"
         "started" -> "начат"
         else -> "не смотрел"

@@ -1,17 +1,23 @@
 package io.github.anatoliysolomichev.overyoutube.ui
 
-import androidx.lifecycle.ViewModel
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.anatoliysolomichev.overyoutube.data.AddBody
 import io.github.anatoliysolomichev.overyoutube.data.Api
 import io.github.anatoliysolomichev.overyoutube.data.ArchiveBody
 import io.github.anatoliysolomichev.overyoutube.data.CacheResponse
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
+import io.github.anatoliysolomichev.overyoutube.data.MergeBody
 import io.github.anatoliysolomichev.overyoutube.data.Meta
+import io.github.anatoliysolomichev.overyoutube.data.TagInfo
+import io.github.anatoliysolomichev.overyoutube.data.TagPair
 import io.github.anatoliysolomichev.overyoutube.data.MarkOlderBody
 import io.github.anatoliysolomichev.overyoutube.data.MoveBody
 import io.github.anatoliysolomichev.overyoutube.data.StateBody
 import io.github.anatoliysolomichev.overyoutube.player.PcLink
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
+import io.github.anatoliysolomichev.overyoutube.someday.Someday
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -21,7 +27,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-class FeedViewModel : ViewModel() {
+class FeedViewModel(application: Application) : AndroidViewModel(application) {
+    private val context get() = getApplication<Application>()
 
     data class UiState(
         /** Лента сверху вниз, как отдаёт сервер: первым — самый свежий. */
@@ -37,6 +44,11 @@ class FeedViewModel : ViewModel() {
         val pc: CacheResponse? = null,
         /** Недавно просмотренное; null — ещё не загружено. */
         val history: List<FeedItem>? = null,
+        /** «Посмотреть когда-нибудь» с сервера; null — ещё не загружено или нет связи. */
+        val someday: List<FeedItem>? = null,
+        /** Реестр тегов: сперва частые; similar — что, возможно, стоит слить. */
+        val tags: List<TagInfo>? = null,
+        val similarTags: List<TagPair> = emptyList(),
         /** Профили качества для «В архив». */
         val meta: Meta = Meta(listOf("360p", "480p", "720p", "audio", "text")),
     )
@@ -136,13 +148,16 @@ class FeedViewModel : ViewModel() {
 
     fun prepareArchive() {
         viewModelScope.launch { ensureMeta() }
+        if (_state.value.tags == null) loadTags()
     }
 
     /** «В архив»: как ссылка с комментарием в Telegram. Из ленты ролик уходит. */
     fun archive(item: FeedItem, comment: String, profile: String) {
         viewModelScope.launch {
             try {
-                val archived = Api.feed.archive(item.videoId, ArchiveBody(comment.trim(), profile))
+                // Название и прочее — на случай ролика не из ленты (из похожих).
+                val body = ArchiveBody(comment.trim(), profile, item.title, item.channelTitle, item.duration)
+                val archived = Api.feed.archive(item.videoId, body)
                 _state.update { s ->
                     s.copy(
                         items = s.items.filterNot { it.videoId == item.videoId },
@@ -151,6 +166,8 @@ class FeedViewModel : ViewModel() {
                 }
                 _events.emit(Event.Message("В архив: ${item.title.orEmpty().take(60)}"))
                 fetch()
+                // Новые теги из комментария — в подсказки.
+                if (comment.contains('#')) loadTags()
             } catch (e: Exception) {
                 _events.emit(Event.Message(Api.describe(e)))
             }
@@ -207,6 +224,122 @@ class FeedViewModel : ViewModel() {
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 _state.update { it.copy(history = it.history ?: emptyList()) }
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    // --- похожие ----------------------------------------------------------
+
+    /** Ролик из похожих — в ленту наверх, то есть после всего, что в ней есть. */
+    fun addToFeed(item: FeedItem) {
+        viewModelScope.launch {
+            try {
+                Api.feed.add(AddBody.of(item))
+                _events.emit(Event.Message("В ленте наверху: ${item.title.orEmpty().take(60)}"))
+                fetch()
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    /** «Смотреть сейчас» ролик из похожих: заводим его в ленте, чтобы после
+     *  просмотра он попал в историю и решение по нему не потерялось. */
+    fun watchNow(item: FeedItem) {
+        viewModelScope.launch { runCatching { Api.feed.add(AddBody.of(item)) } }
+    }
+
+    // --- «Посмотреть когда-нибудь» -----------------------------------------
+
+    fun loadSomeday() {
+        viewModelScope.launch {
+            try {
+                val items = Api.feed.someday().items
+                Someday.cleanup(context, items.mapTo(HashSet()) { it.videoId })
+                _state.update { it.copy(someday = items) }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                // Без связи список берётся из того, что уже скачано.
+                _state.update { it.copy(someday = null) }
+            }
+        }
+    }
+
+    /** В «Когда-нибудь»: из ленты уходит, на телефон скачивается по Wi-Fi. */
+    fun toSomeday(item: FeedItem, quality: String) {
+        Someday.add(context, item, quality)
+        _state.update { s -> s.copy(items = s.items.filterNot { it.videoId == item.videoId }) }
+        viewModelScope.launch {
+            try {
+                Api.feed.toSomeday(AddBody.of(item))
+                _events.emit(Event.Message("В «Когда-нибудь»: ${item.title.orEmpty().take(50)} — скачается по Wi-Fi"))
+                fetch()
+                loadSomeday()
+            } catch (e: Exception) {
+                Someday.delete(context, item.videoId)
+                _events.emit(Event.Message(Api.describe(e)))
+                fetch()
+            }
+        }
+    }
+
+    /** Из «Когда-нибудь» обратно в ленту или «Удалить»: файл с телефона стирается. */
+    fun leaveSomeday(item: FeedItem, state: String) {
+        _state.update { s -> s.copy(someday = s.someday?.filterNot { it.videoId == item.videoId }) }
+        Someday.delete(context, item.videoId)
+        viewModelScope.launch {
+            try {
+                Api.feed.setState(item.videoId, StateBody(state))
+                _events.emit(Event.Message(
+                    if (state == "new") "Снова в ленте: ${item.title.orEmpty().take(60)}"
+                    else "Удалено: ${item.title.orEmpty().take(60)}"
+                ))
+                fetch()
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+                loadSomeday()
+            }
+        }
+    }
+
+    // --- теги ----------------------------------------------------------------
+
+    fun loadTags() {
+        viewModelScope.launch {
+            try {
+                val response = Api.feed.tags()
+                _state.update { it.copy(tags = response.tags, similarTags = response.similar) }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (_state.value.tags == null) _state.update { it.copy(tags = emptyList()) }
+            }
+        }
+    }
+
+    /** Слить тег from в into (into может быть новым именем — переименование). */
+    fun mergeTag(from: String, into: String) {
+        viewModelScope.launch {
+            try {
+                val videos = Api.feed.mergeTags(MergeBody(from, into)).videos
+                _events.emit(Event.Message(
+                    "#$from → #$into" + if (videos > 0) " · у роликов: $videos" else ""
+                ))
+                loadTags()
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    fun deleteTag(tag: String) {
+        viewModelScope.launch {
+            try {
+                Api.feed.deleteTag(tag)
+                _state.update { s -> s.copy(tags = s.tags?.filterNot { it.tag == tag }) }
+                _events.emit(Event.Message("Тег #$tag убран"))
+                loadTags()
+            } catch (e: Exception) {
                 _events.emit(Event.Message(Api.describe(e)))
             }
         }

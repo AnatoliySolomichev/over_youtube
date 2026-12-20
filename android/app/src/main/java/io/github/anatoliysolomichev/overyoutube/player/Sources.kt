@@ -10,6 +10,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.dash.manifest.DashManifestParser
@@ -20,6 +21,7 @@ import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.youtube.NewPipeDownloader
 import io.github.anatoliysolomichev.overyoutube.youtube.Playable
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.services.youtube.ItagItem
@@ -97,20 +99,35 @@ object Sources {
         return MergingMediaSource(true, streamSource(video, p, meta), audio)
     }
 
+    private fun metadata(item: FeedItem): MediaMetadata = MediaMetadata.Builder()
+        .setTitle(item.title)
+        .setArtist(item.channelTitle)
+        .setArtworkUri(item.thumbnail.ifEmpty { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" }.toUri())
+        .build()
+
     /** Копия с домашнего ПК: обычный mp4 по HTTP — без NewPipe и без YouTube. */
     fun pcSource(url: String, item: FeedItem): MediaSource {
         val mediaItem = MediaItem.Builder()
             .setMediaId(item.videoId)
             .setUri(url)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(item.title)
-                    .setArtist(item.channelTitle)
-                    .setArtworkUri(item.thumbnail.ifEmpty { null }?.toUri())
-                    .build()
-            )
+            .setMediaMetadata(metadata(item))
             .build()
         return ProgressiveMediaSource.Factory(PcLink.dataSourceFactory()).createMediaSource(mediaItem)
+    }
+
+    /** Скачанное на телефон («Когда-нибудь»): видео и звук — отдельные файлы,
+     *  плеер играет их вместе. video = null — только звук. */
+    fun localSource(video: File?, audio: File, item: FeedItem): MediaSource {
+        val factory = ProgressiveMediaSource.Factory(FileDataSource.Factory())
+        fun source(file: File) = factory.createMediaSource(
+            MediaItem.Builder()
+                .setMediaId(item.videoId)
+                .setUri(Uri.fromFile(file))
+                .setMediaMetadata(metadata(item))
+                .build()
+        )
+        val sound = source(audio)
+        return if (video == null) sound else MergingMediaSource(true, source(video), sound)
     }
 
     private fun streamSource(stream: Stream, p: Playable, meta: MediaMetadata): MediaSource {

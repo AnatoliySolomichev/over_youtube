@@ -130,6 +130,7 @@ fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
             item = item,
             profiles = state.meta.profiles,
             defaultProfile = state.meta.defaultProfile,
+            knownTags = state.tags.orEmpty(),
             onDismiss = { archiveFor = null },
             onConfirm = { comment, profile -> vm.archive(item, comment, profile); archiveFor = null },
         )
@@ -140,7 +141,7 @@ fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
 private fun historyNote(item: FeedItem): String {
     val state = when (item.state) {
         "watched" -> "просмотрено"
-        "dismissed" -> "не интересно"
+        "dismissed" -> "удалено"
         "archived" -> "в архиве"
         else -> item.state
     }

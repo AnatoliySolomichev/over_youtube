@@ -430,7 +430,8 @@ class Database:
             "ON CONFLICT(alias) DO UPDATE SET canonical = excluded.canonical",
             (old, new),
         )
-        # Заметки помечаем: notes.md в архиве перепишется с новым тегом.
+        # Заметки помечаем: там, где по базе пишется notes.md (у агента),
+        # файл перепишется с новым тегом при ближайшей сверке.
         if videos:
             marks = ",".join("?" * len(videos))
             self.conn.execute(
