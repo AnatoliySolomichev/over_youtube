@@ -1,13 +1,21 @@
 package io.github.anatoliysolomichev.overyoutube.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
+import android.provider.Settings
+import android.view.OrientationEventListener
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
-import androidx.activity.compose.BackHandler
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -57,6 +65,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -78,7 +87,24 @@ fun PlayerScreen(onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
     val state by PlayerController.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val vertical = (state.videoAspect ?: (16f / 9f)) < 1f
+
+    // Во весь экран — кнопкой плеера; с автоповоротом — ещё и поворотом телефона.
+    // remember, а не rememberSaveable: зашёл в плеер, держа телефон боком, —
+    // сразу во весь экран, что бы ни было в прошлый раз.
+    var fullscreen by remember { mutableStateOf(landscape) }
+    var wasLandscape by remember { mutableStateOf(landscape) }
+    LaunchedEffect(landscape) {
+        if (landscape != wasLandscape) {
+            // Положил телефон боком — во весь экран; поднял обратно — выход.
+            // Вертикальный ролик и стоймя смотрится во весь экран: его не трогаем.
+            if (landscape) fullscreen = true else if (!vertical) fullscreen = false
+            wasLandscape = landscape
+        }
+    }
+    FullscreenEffect(fullscreen, vertical)
     BackHandler(onBack = onBack)
+    BackHandler(enabled = fullscreen) { fullscreen = false }
 
     // Android 13+: без разрешения на уведомления кнопок в шторке и на экране
     // блокировки может не быть. Спрашиваем один раз — когда плеер впервые нужен.
@@ -109,8 +135,8 @@ fun PlayerScreen(onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
         }
     }
 
-    if (landscape) {
-        VideoView(Modifier.fillMaxSize().background(Color.Black))
+    if (fullscreen) {
+        VideoView(Modifier.fillMaxSize().background(Color.Black), fullscreen = true) { fullscreen = it }
         return
     }
 
@@ -125,7 +151,12 @@ fun PlayerScreen(onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
         },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
-            VideoView(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black))
+            // Вертикальный ролик — в квадрате, а не крошкой посреди полосы 16:9.
+            val boxAspect = (state.videoAspect ?: (16f / 9f)).coerceIn(1f, 16f / 9f)
+            VideoView(
+                Modifier.fillMaxWidth().aspectRatio(boxAspect).background(Color.Black),
+                fullscreen = false,
+            ) { fullscreen = it }
             if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
 
             val item = state.current
@@ -138,7 +169,7 @@ fun PlayerScreen(onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
                 )
                 if (item != null) {
                     Text(
-                        item.channelTitle.orEmpty(),
+                        item.channelTitle.orEmpty() + if (state.fromPc) " · с ПК по Wi-Fi" else "",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -206,7 +237,7 @@ fun PlayerScreen(onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
 
 @OptIn(UnstableApi::class)
 @Composable
-private fun VideoView(modifier: Modifier) {
+private fun VideoView(modifier: Modifier, fullscreen: Boolean, onFullscreen: (Boolean) -> Unit) {
     AndroidView(
         factory = { ctx ->
             PlayerView(ctx).apply {
@@ -214,15 +245,83 @@ private fun VideoView(modifier: Modifier) {
                 setShowNextButton(true)
                 setShowPreviousButton(false)
                 setShowSubtitleButton(false)
+                // Обработчик включает в плеере кнопку «во весь экран».
+                setFullscreenButtonClickListener { onFullscreen(it) }
                 controllerShowTimeoutMs = 2500
                 keepScreenOn = true
             }
         },
-        update = { it.player = PlayerController.player },
+        update = {
+            it.player = PlayerController.player
+            it.setFullscreenButtonState(fullscreen)
+        },
         onRelease = { it.player = null },
         modifier = modifier,
     )
 }
+
+/**
+ * Во весь экран: прячутся системные полоски, а горизонтальный ролик
+ * поворачивает экран боком — даже при выключенном автоповороте. Уходя
+ * с экрана плеера, всё возвращаем как было.
+ */
+@Composable
+private fun FullscreenEffect(fullscreen: Boolean, vertical: Boolean) {
+    val activity = LocalActivity.current ?: return
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        onDispose {
+            WindowCompat.getInsetsController(activity.window, view)
+                .show(WindowInsetsCompat.Type.systemBars())
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+    DisposableEffect(fullscreen, vertical) {
+        val bars = WindowCompat.getInsetsController(activity.window, view)
+        val autoRotate = Settings.System.getInt(
+            activity.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0,
+        ) == 1
+        var waiting: OrientationEventListener? = null
+        if (fullscreen) {
+            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            bars.hide(WindowInsetsCompat.Type.systemBars())
+            if (vertical) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            } else if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED ||
+                activity.resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
+            ) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                // С автоповоротом: телефон лёг боком — поворот снова за датчиком,
+                // и поднять телефон стоймя значит выйти из полного экрана.
+                if (autoRotate) waiting = releaseWhen(activity, ::sideways)
+            }
+        } else {
+            bars.show(WindowInsetsCompat.Type.systemBars())
+            if (autoRotate) {
+                // Вышли кнопкой, держа телефон боком: экран стоймя, пока телефон
+                // не поднимут, — иначе датчик тут же положил бы его обратно.
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                waiting = releaseWhen(activity, ::upright)
+            } else {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
+        onDispose { waiting?.disable() }
+    }
+}
+
+/** Когда телефон физически повернут как надо — отдать поворот экрана системе. */
+private fun releaseWhen(activity: Activity, ready: (Int) -> Boolean): OrientationEventListener =
+    object : OrientationEventListener(activity) {
+        override fun onOrientationChanged(degrees: Int) {
+            if (degrees == ORIENTATION_UNKNOWN || !ready(degrees)) return
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            disable()
+        }
+    }.also { it.enable() }
+
+private fun upright(degrees: Int) = degrees <= 30 || degrees >= 330
+private fun sideways(degrees: Int) = degrees in 60..120 || degrees in 240..300
 
 private fun speedLabel(speed: Float): String {
     val number = if (speed % 1f == 0f) speed.toInt().toString()

@@ -10,6 +10,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
@@ -50,6 +51,10 @@ import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
  * Очередь: играет текущий ролик, а следующий готовится заранее и добавляется
  * в плейлист плеера, чтобы переход был без паузы. Ссылки YouTube живут
  * несколько часов, поэтому дальше одного ролика вперёд не готовим.
+ *
+ * Ролик, который уже лежит на домашнем ПК, дома берётся оттуда по Wi-Fi
+ * (PcLink): без запросов к YouTube и без его проверки «не робот». Не вышло —
+ * тот же ролик с YouTube, с того же места.
  */
 @OptIn(UnstableApi::class)
 object PlayerController {
@@ -68,6 +73,10 @@ object PlayerController {
         /** Таймер сна: когда остановиться (мс от эпохи) или «в конце ролика». */
         val sleepAt: Long? = null,
         val sleepAtEnd: Boolean = false,
+        /** Текущий ролик идёт с домашнего ПК, а не с YouTube. */
+        val fromPc: Boolean = false,
+        /** Ширина к высоте у видео; меньше 1 — вертикальное (Shorts). */
+        val videoAspect: Float? = null,
     )
 
     private val _state = MutableStateFlow(State())
@@ -87,6 +96,9 @@ object PlayerController {
     private val inPlayer = mutableSetOf<String>()
     private val marked = mutableSetOf<String>()
     private val retried = mutableSetOf<String>()
+    /** Какие ролики в плеере взяты с ПК, и какие с ПК не сыграли. */
+    private val pcSourced = mutableSetOf<String>()
+    private val pcFailed = mutableSetOf<String>()
     private var loadJob: Job? = null
     private var prefetchJob: Job? = null
     /** Какой ролик сейчас готовится заранее — чтобы не просить YouTube дважды. */
@@ -132,6 +144,7 @@ object PlayerController {
         index = startAt
         inPlayer.clear()
         retried.clear()
+        pcFailed.clear()
         exo.stop()
         exo.clearMediaItems()
         _state.update { it.copy(error = null) }
@@ -223,9 +236,24 @@ object PlayerController {
 
     // --- загрузка роликов ---------------------------------------------------
 
-    private suspend fun buildSource(item: FeedItem): MediaSource = withContext(Dispatchers.IO) {
-        val playable = YouTube.resolve(item.videoId)
-        Sources.mediaSource(playable, item.thumbnail.ifEmpty { null })
+    private class Built(val source: MediaSource, val fromPc: Boolean)
+
+    private suspend fun buildSource(item: FeedItem): Built {
+        // Ролик уже на ПК, а мы дома — берём оттуда.
+        val tryPc = item.cache == "cached" && item.videoId !in pcFailed
+        return withContext(Dispatchers.IO) {
+            if (tryPc) {
+                PcLink.mediaUrl(app, item.videoId)?.let { url ->
+                    return@withContext Built(Sources.pcSource(url, item), fromPc = true)
+                }
+            }
+            val playable = YouTube.resolve(item.videoId)
+            Built(Sources.mediaSource(playable, item.thumbnail.ifEmpty { null }), fromPc = false)
+        }
+    }
+
+    private fun noteSource(item: FeedItem, built: Built) {
+        if (built.fromPc) pcSourced += item.videoId else pcSourced -= item.videoId
     }
 
     private fun resumeMs(item: FeedItem): Long {
@@ -240,7 +268,7 @@ object PlayerController {
         prefetching = null
         publish(loading = true)
         loadJob = scope.launch {
-            val source = try {
+            val built = try {
                 buildSource(item)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -248,7 +276,8 @@ object PlayerController {
                 return@launch
             }
             val exo = player ?: return@launch
-            exo.setMediaSource(source, keepPositionMs ?: resumeMs(item))
+            noteSource(item, built)
+            exo.setMediaSource(built.source, keepPositionMs ?: resumeMs(item))
             inPlayer.clear()
             inPlayer += item.videoId
             exo.prepare()
@@ -264,7 +293,7 @@ object PlayerController {
         prefetchJob?.cancel()
         prefetching = next.videoId
         prefetchJob = scope.launch {
-            val source = try {
+            val built = try {
                 buildSource(next)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -276,7 +305,8 @@ object PlayerController {
                 if (prefetching == next.videoId) prefetching = null
             }
             if (queue.getOrNull(index + 1)?.videoId == next.videoId) {
-                player?.addMediaSource(source)
+                noteSource(next, built)
+                player?.addMediaSource(built.source)
                 inPlayer += next.videoId
             }
         }
@@ -288,9 +318,11 @@ object PlayerController {
         Log.w(TAG, "не играется ${item.videoId}: $why", e)
         _state.update { it.copy(error = "«${item.title.orEmpty().take(60)}»: $why") }
         // «Докажи, что не робот» — это про весь IP, а не про ролик: следующие
-        // ролики не откроются тоже, а каждая попытка только продлевает запрет.
+        // ролики с YouTube не откроются тоже, а каждая попытка только продлевает
+        // запрет. Но то, что лежит на ПК, YouTube не нужно: дома идём к нему.
         if (isBotCheck(e)) {
             publish(loading = false)
+            nextFromPc(item)
             return
         }
         if (index + 1 < queue.size) {
@@ -298,6 +330,27 @@ object PlayerController {
             load(index)
         } else {
             publish(loading = false)
+        }
+    }
+
+    /** YouTube не пускает — следующий по ленте ролик, который лежит на ПК, если
+     *  ПК рядом. Пропущенный остаётся в ленте непросмотренным. */
+    private fun nextFromPc(failed: FeedItem) {
+        val at = index
+        val list = queue
+        val next = (at + 1 until list.size).firstOrNull {
+            list[it].cache == "cached" && list[it].videoId !in pcFailed
+        } ?: return
+        scope.launch {
+            val home = withContext(Dispatchers.IO) { PcLink.isHome(app) }
+            // Пока проверяли, могли выбрать другой ролик — тогда не вмешиваемся.
+            if (!home || index != at || queue !== list) return@launch
+            _state.update {
+                it.copy(error = "«${failed.title.orEmpty().take(60)}»: YouTube просит доказать, " +
+                    "что ты не робот, — ролик остался в ленте. Пока играет то, что есть на ПК")
+            }
+            index = next
+            load(index)
         }
     }
 
@@ -318,6 +371,12 @@ object PlayerController {
     }
 
     // --- отметки и позиции на сервере ---------------------------------------
+
+    /** Досмотрел до конца. Ролик из истории, уже отправленный в архив, так
+     *  и остаётся в архиве: иначе сервер не уберёт его копию с ПК. */
+    private fun markWatched(item: FeedItem) {
+        if (item.state != "archived") mark(item, "watched")
+    }
 
     private fun mark(item: FeedItem, state: String) {
         if (!marked.add(item.videoId)) return
@@ -342,12 +401,14 @@ object PlayerController {
     }
 
     private fun publish(loading: Boolean = _state.value.loading) {
+        val current = queue.getOrNull(index)
         _state.update {
             it.copy(
-                current = queue.getOrNull(index),
+                current = current,
                 upNext = queue.drop(index + 1).take(30),
                 loading = loading,
                 isPlaying = player?.isPlaying == true,
+                fromPc = current != null && current.videoId in pcSourced,
             )
         }
     }
@@ -360,7 +421,7 @@ object PlayerController {
             val previous = queue.getOrNull(index)
             // Сам перешёл к следующему — значит, прежний досмотрен до конца.
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previous != null && previous.videoId != id) {
-                mark(previous, "watched")
+                markWatched(previous)
             }
             index = newIndex
             if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
@@ -374,7 +435,7 @@ object PlayerController {
             if (playbackState != Player.STATE_ENDED) return
             // Кончился последний ролик плейлиста — заранее следующий не
             // подготовился. Отмечаем и берём его сейчас.
-            queue.getOrNull(index)?.let { mark(it, "watched") }
+            queue.getOrNull(index)?.let(::markWatched)
             // Встал на паузу сам — по таймеру сна «в конце ролика»: дальше не идём.
             if (player?.playWhenReady == false) {
                 publish(loading = false)
@@ -391,7 +452,7 @@ object PlayerController {
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             // Таймер «в конце ролика»: плеер встал на последнем кадре.
             if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
-                queue.getOrNull(index)?.let { mark(it, "watched") }
+                queue.getOrNull(index)?.let(::markWatched)
                 setSleepTimer(null)
             }
         }
@@ -413,6 +474,16 @@ object PlayerController {
 
         override fun onPlayerError(error: PlaybackException) {
             val item = queue.getOrNull(index) ?: return
+            // С ПК не играет — уснул, ушли из дома, копию как раз стёрли. Тот же
+            // ролик с YouTube, с того же места; попытку YouTube это не тратит.
+            if (item.videoId in pcSourced) {
+                Log.w(TAG, "с ПК не играет, беру с YouTube: ${error.errorCodeName}")
+                pcFailed += item.videoId
+                pcSourced -= item.videoId
+                PcLink.forget()
+                load(index, keepPositionMs = player?.currentPosition ?: 0)
+                return
+            }
             // Ссылки YouTube живут несколько часов: после долгой паузы сервер
             // отвечает 403. Берём свежие и продолжаем с того же места.
             if (retried.add(item.videoId)) {
@@ -425,6 +496,14 @@ object PlayerController {
 
         override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
             _state.update { it.copy(speed = playbackParameters.speed) }
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            // Нули приходят, когда видеодорожку выключили (экран погас), —
+            // прежнее значение тогда честнее.
+            if (videoSize.width <= 0 || videoSize.height <= 0) return
+            val aspect = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+            _state.update { it.copy(videoAspect = aspect) }
         }
     }
 }

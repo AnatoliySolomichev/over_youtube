@@ -3,6 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Дома ли телефон: ролики с ПК берутся только по Wi-Fi. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Игра в фоне: служба на переднем плане с уведомлением, и чтобы с погасшим
          экраном не засыпали процессор и Wi-Fi. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

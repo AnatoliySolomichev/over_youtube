@@ -26,7 +26,10 @@ class ApiTest(AioHTTPTestCase):
         app.add_routes(AppApi(self.feed, ["pc-token", "phone-token", ""],
                               lookup=self.fake_lookup, archive=self.fake_archive,
                               meta={"profiles": ["360p", "audio"],
-                                    "default_profile": "360p"}).routes())
+                                    "default_profile": "360p"},
+                              pc_status=lambda: {"online": True,
+                                                 "lan": ["http://192.168.0.5:8098"],
+                                                 "lan_token": "lan-key"}).routes())
         return app
 
     async def fake_archive(self, video_id, comment, profile):
@@ -186,6 +189,27 @@ class ApiTest(AioHTTPTestCase):
 
         resp = await self.client.get("/api/meta", headers=AUTH)
         self.assertEqual((await resp.json())["default_profile"], "360p")
+
+    async def test_cache_tells_where_the_pc_is(self):
+        resp = await self.client.get("/api/cache", headers=AUTH)
+        pc = (await resp.json())["pc"]
+        self.assertEqual((pc["online"], pc["lan"], pc["lan_token"]),
+                         (True, ["http://192.168.0.5:8098"], "lan-key"))
+
+    async def test_history(self):
+        self.feed.subscribe(CH)
+        self.fill(1, 2, 3)
+        for n in (1, 3):
+            await self.client.post(f"/api/feed/{vid(n)}/state", headers=AUTH,
+                                   json={"state": "watched"})
+        resp = await self.client.get("/api/history", headers=AUTH)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual({i["video_id"] for i in (await resp.json())["items"]},
+                         {vid(1), vid(3)})
+        resp = await self.client.get("/api/history?limit=1", headers=AUTH)
+        self.assertEqual(len((await resp.json())["items"]), 1)
+        resp = await self.client.get("/api/history?limit=много", headers=AUTH)
+        self.assertEqual(resp.status, 400)
 
     async def test_refresh_without_refresher(self):
         resp = await self.client.post("/api/refresh", headers=AUTH)

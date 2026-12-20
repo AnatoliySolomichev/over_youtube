@@ -125,6 +125,8 @@ class Feed:
         conn.row_factory = sqlite3.Row
         conn.executescript(FEED_SCHEMA)
         conn.commit()
+        # Будит агента, который ждёт, что стереть с ПК (wait_cache_deletions).
+        self._deletions = asyncio.Event()
 
     # --- подписки -----------------------------------------------------
 
@@ -558,7 +560,8 @@ class Feed:
         self.conn.commit()
 
     def request_cache_delete(self, video_id: str) -> dict | None:
-        """«Удалить с ПК»: файл сотрёт агент, когда выйдет на связь.
+        """«Удалить с ПК»: файл сотрёт агент — сразу, если ПК включён (он
+        ждёт в wait_cache_deletions), иначе когда выйдет на связь.
         None — на ПК этого ролика нет."""
         cur = self.conn.execute(
             "UPDATE pc_cache SET status = 'delete', updated_at = ? "
@@ -566,7 +569,10 @@ class Feed:
             (time.time(), video_id),
         )
         self.conn.commit()
-        return self.get(video_id) if cur.rowcount else None
+        if not cur.rowcount:
+            return None
+        self._deletions.set()
+        return self.get(video_id)
 
     def cache_deletions(self) -> list[dict]:
         """Что агенту стереть с ПК по решению из приложения."""
@@ -574,6 +580,42 @@ class Feed:
             "SELECT video_id, path FROM pc_cache WHERE status = 'delete'"
         ).fetchall()
         return [dict(r) for r in rows]
+
+    async def wait_cache_deletions(self, timeout: float) -> list[dict]:
+        """Длинный опрос для агента: есть что стереть — отвечает сразу, нет —
+        ждёт до timeout секунд, пока в приложении не нажмут «Удалить с ПК».
+        Так файл исчезает через секунду, а не между скачиваниями ленты."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            # Сбросить до проверки: удаление, пришедшее после неё, разбудит снова.
+            self._deletions.clear()
+            items = self.cache_deletions()
+            remaining = deadline - loop.time()
+            if items or remaining <= 0:
+                return items
+            try:
+                await asyncio.wait_for(self._deletions.wait(), remaining)
+            except TimeoutError:
+                pass
+
+    def history(self, limit: int = 100) -> list[dict]:
+        """Недавно просмотренное, отклонённое и отправленное в архив — сперва
+        самое свежее. Отсюда можно решить уже после просмотра: в архив или
+        вернуть в ленту, — в том числе для Shorts и роликов, которых нет на ПК."""
+        limit = max(1, min(int(limit), 500))
+        rows = self.conn.execute(
+            """
+            SELECT f.*, p.status AS cache, p.bytes AS cache_bytes
+            FROM feed f LEFT JOIN pc_cache p ON p.video_id = f.video_id
+            WHERE f.state IN ('watched', 'dismissed', 'archived')
+              AND f.state_at IS NOT NULL
+            ORDER BY f.state_at DESC, f.video_id
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [_item(r) for r in rows]
 
     def cached_items(self) -> list[dict]:
         """Всё, что лежит на ПК. Сперва ждущее решения — просмотренное,

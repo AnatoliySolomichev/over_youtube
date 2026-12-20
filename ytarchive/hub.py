@@ -13,7 +13,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import secrets
 import time
 
 from aiohttp import web
@@ -29,6 +31,13 @@ log = logging.getLogger(__name__)
 
 # Через сколько считать взятое агентом задание брошенным и вернуть в очередь.
 STALE_TASK_SECONDS = 6 * 3600
+
+# Сколько агент ждёт ответа на длинный опрос «что стереть с ПК». Меньше
+# минуты, чтобы обрыв SSH-туннеля замечался быстро.
+DELETIONS_WAIT_SECONDS = 50
+
+# ПК считается на связи, если обращался к серверу не раньше этого.
+AGENT_ONLINE_SECONDS = 90
 
 
 class Hub:
@@ -61,6 +70,11 @@ class Hub:
         self.notifier = botmod.Notifier(self.bot, cfg.telegram.channel_id)
         self.dp = botmod.build_dispatcher(cfg, self.db, self.notifier)
         botmod.register_intake(self.dp, cfg, self.db, self.notifier, self._offer)
+
+        # Когда агент последний раз обращался и сколько его длинных опросов
+        # сейчас открыто: пока хоть один открыт, ПК точно на связи.
+        self._agent_contact = 0.0
+        self._agent_waiting = 0
 
     # --- реакция на новую ссылку --------------------------------------
 
@@ -104,6 +118,7 @@ class Hub:
     async def _guard(self, request: web.Request) -> web.Response | None:
         if not self._authorized(request):
             return web.json_response({"error": "unauthorized"}, status=401)
+        self._agent_contact = time.time()
         return None
 
     async def handle_tasks(self, request: web.Request) -> web.Response:
@@ -171,6 +186,10 @@ class Hub:
         payload = await request.json()
         previous = self.db.agent_status()
         self.db.save_agent_status(payload)
+        # Адрес ПК в домашней сети — для приложения: дома оно берёт ролики
+        # с ПК по Wi-Fi, а не с YouTube.
+        lan = payload.get("lan")
+        self.db.set_state("agent_lan", json.dumps(lan if isinstance(lan, dict) else {}))
 
         # Предупреждаем один раз на пересечении порога, а не каждый раз.
         limit = payload.get("buffer_limit") or 0
@@ -189,7 +208,38 @@ class Hub:
                     f"({storage.human_bytes(used)} из "
                     f"{storage.human_bytes(limit)}).\n{hint}"
                 )
-        return web.json_response({"ok": True})
+        # Ключ, по которому ПК пускает телефон к роликам по Wi-Fi.
+        return web.json_response({"ok": True, "lan_token": self._lan_token()})
+
+    # --- ПК для приложения ------------------------------------------------
+
+    def _lan_token(self) -> str:
+        """Ключ для раздачи по Wi-Fi: свой, не токен приложения — он ходит
+        по домашней сети открытым текстом и открывает только ролики на ПК.
+        Создаётся один раз и хранится в базе."""
+        token = self.db.get_state("pc_lan_token")
+        if not token:
+            token = secrets.token_urlsafe(24)
+            self.db.set_state("pc_lan_token", token)
+        return token
+
+    def pc_status(self) -> dict:
+        """ПК для приложения: на связи ли и по каким адресам он дома."""
+        row = self.db.agent_status()
+        seen = max(self._agent_contact, (row["seen_at"] or 0) if row else 0)
+        online = self._agent_waiting > 0 or time.time() - seen < AGENT_ONLINE_SECONDS
+        try:
+            lan = json.loads(self.db.get_state("agent_lan") or "{}")
+        except ValueError:
+            lan = {}
+        port = lan.get("port")
+        hosts = [h for h in lan.get("hosts") or [] if isinstance(h, str)]
+        return {
+            "online": online,
+            "seen_at": seen or None,
+            "lan": [f"http://{h}:{port}" for h in hosts] if port else [],
+            "lan_token": self._lan_token() if port else None,
+        }
 
     # --- лента на ПК ---------------------------------------------------
 
@@ -202,6 +252,24 @@ class Hub:
             "download": self.feed.cache_candidates(limit),
             "delete": self.feed.cache_deletions(),
         })
+
+    async def handle_cache_deletions(self, request: web.Request) -> web.Response:
+        """Длинный опрос агента: ответ приходит, как только в приложении
+        нажали «Удалить с ПК», — или пустой через wait секунд."""
+        if denied := await self._guard(request):
+            return denied
+        try:
+            wait = float(request.query.get("wait", 0))
+        except ValueError:
+            wait = 0
+        wait = max(0.0, min(wait, DELETIONS_WAIT_SECONDS))
+        self._agent_waiting += 1
+        try:
+            items = await self.feed.wait_cache_deletions(wait)
+        finally:
+            self._agent_waiting -= 1
+            self._agent_contact = time.time()
+        return web.json_response({"delete": items})
 
     async def handle_cache_report(self, request: web.Request) -> web.Response:
         """Агент отчитывается о ролике ленты или о том, что место кончилось."""
@@ -280,6 +348,7 @@ class Hub:
             web.post("/agent/status", self.handle_status),
             web.get("/agent/cache", self.handle_cache),
             web.post("/agent/cache", self.handle_cache_report),
+            web.get("/agent/cache/deletions", self.handle_cache_deletions),
         ])
         app.add_routes(apimod.AppApi(
             self.feed, [self.cfg.hub.token, self.cfg.hub.app_token],
@@ -290,6 +359,7 @@ class Hub:
                 "profiles": list(self.cfg.download.profiles),
                 "default_profile": self.cfg.download.default_profile,
             },
+            pc_status=self.pc_status,
         ).routes())
         return app
 

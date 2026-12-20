@@ -53,6 +53,9 @@ class AgentConfig:
     hub_url: str = "http://127.0.0.1:8080"
     token: str = ""
     poll_seconds: float = 60
+    # Раздача ленты на ПК телефону по домашней сети; 0 — выключена.
+    lan_port: int = 8098
+    lan_host: str = "0.0.0.0"
 
 
 @dataclass(frozen=True)
@@ -178,6 +181,8 @@ def load(path: Path | str | None = None) -> Config:
             hub_url=ag.get("hub_url", "http://127.0.0.1:8080").rstrip("/"),
             token=ag.get("token", ""),
             poll_seconds=float(ag.get("poll_seconds", 60)),
+            lan_port=int(ag.get("lan_port", 8098)),
+            lan_host=str(ag.get("lan_host", "0.0.0.0")),
         ),
         storage=StorageConfig(
             buffer=_resolve(st.get("buffer", "~/YouTube-буфер")),

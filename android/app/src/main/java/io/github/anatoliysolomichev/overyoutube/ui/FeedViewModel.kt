@@ -10,6 +10,7 @@ import io.github.anatoliysolomichev.overyoutube.data.Meta
 import io.github.anatoliysolomichev.overyoutube.data.MarkOlderBody
 import io.github.anatoliysolomichev.overyoutube.data.MoveBody
 import io.github.anatoliysolomichev.overyoutube.data.StateBody
+import io.github.anatoliysolomichev.overyoutube.player.PcLink
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,6 +35,8 @@ class FeedViewModel : ViewModel() {
         val fresh: Set<String> = emptySet(),
         /** Что лежит на домашнем ПК; null — ещё не загружено. */
         val pc: CacheResponse? = null,
+        /** Недавно просмотренное; null — ещё не загружено. */
+        val history: List<FeedItem>? = null,
         /** Профили качества для «В архив». */
         val meta: Meta = Meta(listOf("360p", "480p", "720p", "audio", "text")),
     )
@@ -105,10 +108,11 @@ class FeedViewModel : ViewModel() {
         loadPc()
     }
 
-    /** Что лежит на ПК — для кнопки «ПК» и её экрана. */
+    /** Что лежит на ПК — для кнопки «ПК» и её экрана; заодно где ПК дома. */
     suspend fun loadPc() {
         try {
             val pc = Api.feed.cache()
+            PcLink.update(pc.pc)
             _state.update { it.copy(pc = pc) }
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
@@ -138,8 +142,13 @@ class FeedViewModel : ViewModel() {
     fun archive(item: FeedItem, comment: String, profile: String) {
         viewModelScope.launch {
             try {
-                Api.feed.archive(item.videoId, ArchiveBody(comment.trim(), profile))
-                _state.update { s -> s.copy(items = s.items.filterNot { it.videoId == item.videoId }) }
+                val archived = Api.feed.archive(item.videoId, ArchiveBody(comment.trim(), profile))
+                _state.update { s ->
+                    s.copy(
+                        items = s.items.filterNot { it.videoId == item.videoId },
+                        history = s.history?.map { if (it.videoId == item.videoId) archived else it },
+                    )
+                }
                 _events.emit(Event.Message("В архив: ${item.title.orEmpty().take(60)}"))
                 fetch()
             } catch (e: Exception) {
@@ -148,12 +157,69 @@ class FeedViewModel : ViewModel() {
         }
     }
 
-    /** «Удалить с ПК»: файл сотрёт агент, когда выйдет на связь. */
+    /**
+     * «Удалить с ПК»: из списков ролик уходит сразу. Файл агент стирает за
+     * секунду, если ПК включён, иначе — когда включится.
+     */
     fun deleteFromPc(item: FeedItem) {
+        val online = _state.value.pc?.pc?.online != false
+        _state.update { s ->
+            s.copy(
+                pc = s.pc?.deleting(item.videoId),
+                items = s.items.map { if (it.videoId == item.videoId) it.copy(cache = "delete") else it },
+                history = s.history?.map { if (it.videoId == item.videoId) it.copy(cache = "delete") else it },
+            )
+        }
         viewModelScope.launch {
             try {
                 Api.feed.deleteFromPc(item.videoId)
-                _events.emit(Event.Message("С ПК удалится: ${item.title.orEmpty().take(60)}"))
+                val title = item.title.orEmpty().take(60)
+                _events.emit(Event.Message(
+                    if (online) "Удалено с ПК: $title" else "ПК не в сети — удалится, когда включится: $title"
+                ))
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+            // Агенту нужна секунда; потом списки — как на самом деле.
+            delay(1500)
+            loadPc()
+        }
+    }
+
+    /** Ролик стирается: в счётчиках его уже нет. */
+    private fun CacheResponse.deleting(videoId: String): CacheResponse {
+        val item = items.firstOrNull { it.videoId == videoId && it.cache == "cached" } ?: return this
+        val decided = item.state == "watched" || item.state == "dismissed"
+        return copy(
+            items = items.map { if (it.videoId == videoId) it.copy(cache = "delete") else it },
+            count = count - 1,
+            bytes = bytes - (item.cacheBytes ?: 0),
+            undecided = undecided - if (decided) 1 else 0,
+        )
+    }
+
+    /** История: недавно просмотренное, отклонённое и отправленное в архив. */
+    fun loadHistory() {
+        viewModelScope.launch {
+            try {
+                val items = Api.feed.history().items
+                _state.update { it.copy(history = items) }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _state.update { it.copy(history = it.history ?: emptyList()) }
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    /** «Вернуть в ленту»: снова непросмотренный, на прежнем месте — обычно
+     *  в самом низу, то есть следующий. */
+    fun restore(item: FeedItem) {
+        viewModelScope.launch {
+            try {
+                Api.feed.setState(item.videoId, StateBody("new"))
+                _state.update { s -> s.copy(history = s.history?.filterNot { it.videoId == item.videoId }) }
+                _events.emit(Event.Message("Снова в ленте: ${item.title.orEmpty().take(60)}"))
                 fetch()
             } catch (e: Exception) {
                 _events.emit(Event.Message(Api.describe(e)))

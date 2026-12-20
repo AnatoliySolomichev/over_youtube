@@ -33,8 +33,8 @@ android {
         applicationId = "io.github.anatoliysolomichev.overyoutube"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3"
+        versionCode = 4
+        versionName = "0.4"
 
         buildConfigField("String", "SERVER_URL", "\"${localProp("overyoutube.server").trimEnd('/')}\"")
         buildConfigField("String", "API_TOKEN", "\"${localProp("overyoutube.token")}\"")

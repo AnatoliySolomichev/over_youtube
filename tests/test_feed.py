@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 import time
 import unittest
@@ -290,3 +291,59 @@ class PcCacheTest(unittest.TestCase):
         self.feed.set_state(vid(1), "archived")
         self.assertEqual(self.feed.cache_summary()["undecided"], 1)
         self.assertNotIn(vid(1), [i["video_id"] for i in self.feed.items()])
+
+    def test_history_latest_decision_first(self):
+        self.feed.set_state(vid(1), "watched")
+        self.feed.set_state(vid(3), "dismissed")
+        self.feed.set_state(vid(2), "archived")           # Shorts — тоже здесь
+        for n, at in ((1, 10.0), (3, 30.0), (2, 20.0)):
+            self.conn.execute("UPDATE feed SET state_at = ? WHERE video_id = ?",
+                              (at, vid(n)))
+        self.feed.record_cache(vid(1), "cached", size=500)
+        history = self.feed.history()
+        self.assertEqual([i["video_id"] for i in history], [vid(3), vid(2), vid(1)])
+        self.assertEqual((history[2]["cache"], history[2]["cache_bytes"]), ("cached", 500))
+        self.assertTrue(history[1]["is_short"])
+        self.assertEqual(len(self.feed.history(limit=1)), 1)
+        # Вернул в ленту — из истории ушёл.
+        self.feed.set_state(vid(3), "new")
+        self.assertNotIn(vid(3), [i["video_id"] for i in self.feed.history()])
+
+
+class CacheDeletionsWaitTest(unittest.IsolatedAsyncioTestCase):
+    """Длинный опрос агента: «Удалить с ПК» доходит до него сразу."""
+
+    async def asyncSetUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.feed = Feed(self.conn)
+        self.feed.subscribe(CH, "Канал")
+        self.feed.add_entries([entry(1, 100), entry(2, 200)])
+        for n in (1, 2):
+            self.feed.record_cache(vid(n), "cached", size=10, path=f"{n}.mp4")
+
+    async def asyncTearDown(self):
+        self.conn.close()
+
+    async def test_answers_at_once_when_something_waits(self):
+        self.feed.request_cache_delete(vid(1))
+        items = await asyncio.wait_for(self.feed.wait_cache_deletions(30), 1)
+        self.assertEqual([i["video_id"] for i in items], [vid(1)])
+
+    async def test_wakes_up_on_delete_request(self):
+        waiter = asyncio.create_task(self.feed.wait_cache_deletions(30))
+        await asyncio.sleep(0.05)
+        self.assertFalse(waiter.done())
+        self.feed.request_cache_delete(vid(2))
+        items = await asyncio.wait_for(waiter, 1)
+        self.assertEqual([i["video_id"] for i in items], [vid(2)])
+
+    async def test_not_on_pc_does_not_wake(self):
+        waiter = asyncio.create_task(self.feed.wait_cache_deletions(0.3))
+        await asyncio.sleep(0.05)
+        self.assertIsNone(self.feed.request_cache_delete(vid(9)))
+        self.assertEqual(await asyncio.wait_for(waiter, 1), [])
+
+    async def test_empty_after_timeout(self):
+        started = time.monotonic()
+        self.assertEqual(await self.feed.wait_cache_deletions(0.1), [])
+        self.assertGreaterEqual(time.monotonic() - started, 0.09)

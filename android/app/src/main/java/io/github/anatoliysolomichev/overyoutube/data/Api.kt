@@ -28,8 +28,10 @@ data class FeedItem(
     @SerialName("published_at") val publishedAt: Double? = null,
     @SerialName("added_at") val addedAt: Double = 0.0,
     @SerialName("sort_at") val sortAt: Double = 0.0,
-    /** new | started | watched | dismissed */
+    /** new | started | watched | dismissed | archived */
     val state: String = "new",
+    /** Когда состояние менялось последний раз: для истории — когда посмотрел. */
+    @SerialName("state_at") val stateAt: Double? = null,
     /** Секунда, на которой остановился. */
     val position: Double = 0.0,
     val duration: Int? = null,
@@ -41,6 +43,18 @@ data class FeedItem(
     @SerialName("cache_bytes") val cacheBytes: Long? = null,
 )
 
+/** Домашний ПК: на связи ли и как до него достучаться дома по Wi-Fi. */
+@Serializable
+data class PcInfo(
+    val online: Boolean = false,
+    /** Когда ПК последний раз был на связи с сервером (секунды от эпохи). */
+    @SerialName("seen_at") val seenAt: Double? = null,
+    /** Адреса ПК в домашней сети, например http://192.168.1.20:8098. */
+    val lan: List<String> = emptyList(),
+    /** Ключ, по которому ПК отдаёт ролики телефону. */
+    @SerialName("lan_token") val lanToken: String? = null,
+)
+
 /** Что лежит на ПК: сперва ждущее решения. */
 @Serializable
 data class CacheResponse(
@@ -49,7 +63,13 @@ data class CacheResponse(
     val bytes: Long = 0,
     /** Просмотрено или отклонено, а копия ещё на ПК — ждёт решения. */
     val undecided: Int = 0,
+    /** Сам ПК; null — сервер старый и о ПК не рассказывает. */
+    val pc: PcInfo? = null,
 )
+
+/** Недавно просмотренное, отклонённое и отправленное в архив — сперва свежее. */
+@Serializable
+data class HistoryResponse(val items: List<FeedItem> = emptyList())
 
 @Serializable
 data class ArchiveBody(val comment: String, val profile: String? = null)
@@ -123,6 +143,9 @@ interface FeedApi {
 
     @GET("api/cache")
     suspend fun cache(): CacheResponse
+
+    @GET("api/history")
+    suspend fun history(@Query("limit") limit: Int = 150): HistoryResponse
 
     @GET("api/meta")
     suspend fun meta(): Meta

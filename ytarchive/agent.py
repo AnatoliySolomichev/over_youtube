@@ -8,6 +8,9 @@
 
 Когда заданий архива нет, агент качает ленту на ПК ([feed_cache]):
 непросмотренное по одному ролику с паузой. Задания архива всегда первыми.
+Стирает с ПК то, что решено удалить в приложении, — сразу: сервер держит
+запрос открытым, пока не нажмут «Удалить с ПК». И раздаёт ленту телефону
+по домашней сети (lan.py).
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ import time
 import aiohttp
 
 from . import backup as backupmod
-from . import pccache, storage, worker
+from . import lan, links, pccache, storage, worker
 from .config import Config
 from .db import Database
 
@@ -28,6 +31,8 @@ log = logging.getLogger(__name__)
 RETRY_FIRST_SECONDS = 5.0
 CACHE_FAILURES_BEFORE_PAUSE = 3
 CACHE_PAUSE_SECONDS = 3600
+# Длинный опрос «что стереть»: сервер держит запрос до 50 секунд.
+DELETIONS_WAIT_SECONDS = 50
 
 
 class Agent:
@@ -44,6 +49,11 @@ class Agent:
         # ждёт час, чтобы не истратить попытки всех роликов разом.
         self._cache_failures = 0
         self._cache_paused_until = 0.0
+        # Ключ для раздачи по Wi-Fi приходит от сервера в ответ на статус.
+        self.lan_token: str | None = None
+        self._lan: lan.LanServer | None = None
+        # Стирают двое — длинный опрос и шаг ленты; по очереди, не вместе.
+        self._delete_lock = asyncio.Lock()
 
     # --- обмен с сервером ---------------------------------------------
 
@@ -78,13 +88,21 @@ class Agent:
             "videos": stats["videos"],
             "total_bytes": stats["bytes"],
         }
+        if self._lan is not None:
+            # Адрес берётся каждый раз: роутер может выдать ПК другой.
+            payload["lan"] = {"port": self.cfg.agent.lan_port,
+                              "hosts": lan.lan_addresses()}
         try:
             async with session.post(
                 f"{self.base}/agent/status", json=payload, headers=self._headers
             ) as resp:
                 resp.raise_for_status()
+                answer = await resp.json()
         except Exception as exc:
             log.debug("статус не отправлен: %s", exc)
+            return
+        if isinstance(answer, dict) and answer.get("lan_token"):
+            self.lan_token = str(answer["lan_token"])
 
     # --- работа --------------------------------------------------------
 
@@ -140,7 +158,9 @@ class Agent:
             log.warning("незнакомое поручение: %s", command)
             return
         try:
-            report = backupmod.run(self.cfg, self.db)
+            # В потоке: перенос идёт долго, а раздача по Wi-Fi и удаления
+            # живут в том же цикле и не должны замирать.
+            report = await asyncio.to_thread(backupmod.run, self.cfg, self.db)
             log.info(
                 "перенесено %d роликов, %s, освобождено %s",
                 report.moved,
@@ -164,6 +184,59 @@ class Agent:
             # лежит, и yt-dlp второй раз его не качает.
             log.warning("отчёт о ленте на ПК не дошёл: %s", exc)
 
+    async def _delete(self, session: aiohttp.ClientSession, items: list[dict]) -> int:
+        """Стирает с ПК то, что решено удалить в приложении, и отчитывается.
+        Возвращает, сколько стереть не вышло."""
+        failed = 0
+        async with self._delete_lock:
+            for item in items:
+                video_id = str(item.get("video_id") or "")
+                if not links.is_video_id(video_id):
+                    continue
+                try:
+                    freed = await asyncio.to_thread(pccache.remove, video_id, self.cfg)
+                except OSError as exc:
+                    # Не отчитываемся: сервер попросит снова, попробуем ещё раз.
+                    log.error("лента на ПК: не стёрся %s: %s", video_id, exc)
+                    failed += 1
+                    continue
+                log.info("лента на ПК: стёрт %s, освобождено %s",
+                         video_id, storage.human_bytes(freed))
+                await self._cache_report(
+                    session, {"video_id": video_id, "status": "deleted"}
+                )
+        return failed
+
+    async def _deletions_loop(self, session: aiohttp.ClientSession) -> None:
+        """Ждёт у сервера, что стереть: он отвечает, как только в приложении
+        нажали «Удалить с ПК». Старый сервер так не умеет — тогда удаления
+        идут, как раньше, между скачиваниями ленты."""
+        retry = RETRY_FIRST_SECONDS
+        timeout = aiohttp.ClientTimeout(total=DELETIONS_WAIT_SECONDS + 20)
+        while True:
+            try:
+                async with session.get(
+                    f"{self.base}/agent/cache/deletions",
+                    params={"wait": DELETIONS_WAIT_SECONDS},
+                    headers=self._headers, timeout=timeout,
+                ) as resp:
+                    if resp.status == 404:
+                        log.info("сервер не умеет ждать удалений — стираю между скачиваниями")
+                        return
+                    resp.raise_for_status()
+                    data = await resp.json()
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                log.debug("ожидание удалений прервалось (%s), повтор через %.0f с",
+                          exc, retry)
+                await asyncio.sleep(retry)
+                retry = min(retry * 2, self.cfg.agent.poll_seconds)
+                continue
+            retry = RETRY_FIRST_SECONDS
+            items = data.get("delete") if isinstance(data, dict) else None
+            if await self._delete(session, items or []):
+                # Не стёрлось — сервер ответит тем же сразу; не долбить его.
+                await asyncio.sleep(self.cfg.agent.poll_seconds)
+
     async def _cache_step(self, session: aiohttp.ClientSession) -> bool:
         """Шаг ленты на ПК: стереть то, что решено удалить, и скачать
         следующий ролик. True — ролик скачан, можно сразу за следующим."""
@@ -182,13 +255,7 @@ class Agent:
             return False
 
         # Стирать — даже если скачивание выключили: решение уже принято.
-        for item in data.get("delete", []):
-            freed = await asyncio.to_thread(pccache.remove, item["video_id"], self.cfg)
-            log.info("лента на ПК: стёрт %s, освобождено %s",
-                     item["video_id"], storage.human_bytes(freed))
-            await self._cache_report(
-                session, {"video_id": item["video_id"], "status": "deleted"}
-            )
+        await self._delete(session, data.get("delete") or [])
 
         todo = data.get("download") or []
         if not fc.enabled or not todo or time.time() < self._cache_paused_until:
@@ -225,38 +292,51 @@ class Agent:
 
     async def run(self) -> None:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=15)
+        if self.cfg.agent.lan_port:
+            server = lan.LanServer(self.cfg.feed_cache.dir, lambda: self.lan_token)
+            if await server.start(self.cfg.agent.lan_host, self.cfg.agent.lan_port):
+                self._lan = server
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            log.info("агент запущен, сервер %s", self.base)
+            deletions = asyncio.create_task(self._deletions_loop(session))
+            try:
+                await self._main_loop(session)
+            finally:
+                deletions.cancel()
+                if self._lan is not None:
+                    await self._lan.stop()
+
+    async def _main_loop(self, session: aiohttp.ClientSession) -> None:
         # Пауза перед повтором растёт от нескольких секунд до poll_seconds.
         # При загрузке агент стартует чуть раньше SSH-туннеля, и с полной
         # минутой ожидания первое задание зря ждало бы её целиком.
         retry = RETRY_FIRST_SECONDS
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            log.info("агент запущен, сервер %s", self.base)
-            while True:
-                try:
-                    await self._send_status(session)
-                    data = await self._get_tasks(session)
-                except aiohttp.ClientError as exc:
-                    log.warning("сервер недоступен (%s), повтор через %.0f с",
-                                exc, retry)
-                    await asyncio.sleep(retry)
-                    retry = min(retry * 2, self.cfg.agent.poll_seconds)
-                    continue
-                retry = RETRY_FIRST_SECONDS
+        while True:
+            try:
+                await self._send_status(session)
+                data = await self._get_tasks(session)
+            except aiohttp.ClientError as exc:
+                log.warning("сервер недоступен (%s), повтор через %.0f с",
+                            exc, retry)
+                await asyncio.sleep(retry)
+                retry = min(retry * 2, self.cfg.agent.poll_seconds)
+                continue
+            retry = RETRY_FIRST_SECONDS
 
-                for command in data.get("commands", []):
-                    await self._run_command(command)
+            for command in data.get("commands", []):
+                await self._run_command(command)
 
-                tasks = data.get("tasks", [])
-                if tasks:
-                    for task in tasks:
-                        await self._run_task(session, task)
-                    continue
+            tasks = data.get("tasks", [])
+            if tasks:
+                for task in tasks:
+                    await self._run_task(session, task)
+                continue
 
-                # Архиву делать нечего — время ленты на ПК. Скачали ролик —
-                # сразу снова спрашиваем: вдруг пришло задание архива.
-                if await self._cache_step(session):
-                    continue
-                await asyncio.sleep(self.cfg.agent.poll_seconds)
+            # Архиву делать нечего — время ленты на ПК. Скачали ролик —
+            # сразу снова спрашиваем: вдруг пришло задание архива.
+            if await self._cache_step(session):
+                continue
+            await asyncio.sleep(self.cfg.agent.poll_seconds)
 
     def close(self) -> None:
         self.db.close()

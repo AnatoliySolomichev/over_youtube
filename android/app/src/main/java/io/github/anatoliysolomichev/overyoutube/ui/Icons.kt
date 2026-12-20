@@ -83,6 +83,14 @@ object Icons {
         moveTo(11.5f, 5.5f); lineTo(5f, 12f); lineTo(11.5f, 18.5f)
     }
 
+    /** Циферблат со стрелкой назад — история просмотров. */
+    val History = icon("history") {
+        moveTo(4.5f, 12f)
+        arcToRelative(7.5f, 7.5f, 0f, true, false, 2.2f, -5.3f)
+        moveTo(4.5f, 4f); lineTo(4.5f, 8.5f); lineTo(9f, 8.5f)
+        moveTo(12f, 8f); lineTo(12f, 12f); lineTo(14.5f, 13.5f)
+    }
+
     val Share = icon("share") {
         moveTo(12f, 15f); lineTo(12f, 4f)
         moveTo(8f, 8f); lineTo(12f, 4f); lineTo(16f, 8f)

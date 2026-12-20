@@ -19,6 +19,7 @@ import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import io.github.anatoliysolomichev.overyoutube.ui.ArchiveDialog
 import io.github.anatoliysolomichev.overyoutube.ui.FeedScreen
 import io.github.anatoliysolomichev.overyoutube.ui.FeedViewModel
+import io.github.anatoliysolomichev.overyoutube.ui.HistoryScreen
 import io.github.anatoliysolomichev.overyoutube.ui.OverYouTubeTheme
 import io.github.anatoliysolomichev.overyoutube.ui.PcScreen
 import io.github.anatoliysolomichev.overyoutube.ui.PlayerScreen
@@ -36,11 +37,14 @@ class MainActivity : ComponentActivity() {
                 val vm: FeedViewModel = viewModel()
                 val vmState by vm.state.collectAsStateWithLifecycle()
                 var screen by rememberSaveable { mutableStateOf("feed") }
+                // Куда вернуться из плеера: в ленту, на «На ПК» или в историю.
+                var playerBack by rememberSaveable { mutableStateOf("feed") }
                 var archiveFor by remember { mutableStateOf<FeedItem?>(null) }
+                val openPlayerFrom = { from: String -> playerBack = from; screen = "player" }
 
                 LaunchedEffect(openPlayer.value) {
                     if (openPlayer.value) {
-                        screen = "player"
+                        if (screen != "player") openPlayerFrom(screen)
                         openPlayer.value = false
                     }
                 }
@@ -50,15 +54,21 @@ class MainActivity : ComponentActivity() {
                 val saved = rememberSaveableStateHolder()
                 saved.SaveableStateProvider(screen) {
                     when (screen) {
-                        "pc" -> PcScreen(vm, onBack = { screen = "feed" })
-                        "player" -> PlayerScreen(
+                        "pc" -> PcScreen(vm, onBack = { screen = "feed" }, onOpenPlayer = { openPlayerFrom("pc") })
+                        "history" -> HistoryScreen(
+                            vm,
                             onBack = { screen = "feed" },
+                            onOpenPlayer = { openPlayerFrom("history") },
+                        )
+                        "player" -> PlayerScreen(
+                            onBack = { screen = playerBack },
                             onArchive = { vm.prepareArchive(); archiveFor = it },
                         )
                         else -> FeedScreen(
                             vm,
                             onOpenPc = { screen = "pc" },
-                            onOpenPlayer = { screen = "player" },
+                            onOpenPlayer = { openPlayerFrom("feed") },
+                            onOpenHistory = { screen = "history" },
                         )
                     }
                 }

@@ -13,7 +13,9 @@
     POST   /api/feed/{id}/move           {} — в самый верх, {up: N}, {above: id}
     POST   /api/feed/{id}/archive        {comment, profile} — в архив, как из Telegram
     POST   /api/feed/{id}/cache/delete   стереть копию с домашнего ПК
-    GET    /api/cache                    что лежит на ПК; сперва ждущее решения
+    GET    /api/history?limit=100        недавно просмотренное, сперва свежее
+    GET    /api/cache                    что лежит на ПК; сперва ждущее решения,
+                                         и сам ПК: на связи ли, адрес дома
     GET    /api/channels                 подписки
     POST   /api/channels                 {channel_id | url, title}
     DELETE /api/channels/{channel_id}
@@ -76,6 +78,7 @@ async def _body(request: web.Request) -> dict:
 
 Lookup = Callable[[str], Awaitable["tuple[str, str] | None"]]
 Archive = Callable[[str, str, "str | None"], Awaitable[dict]]
+PcStatus = Callable[[], dict]
 
 
 class AppApi:
@@ -83,17 +86,21 @@ class AppApi:
                  refresher: Refresher | None = None,
                  lookup: Lookup | None = None,
                  archive: Archive | None = None,
-                 meta: dict | None = None):
+                 meta: dict | None = None,
+                 pc_status: PcStatus | None = None):
         """lookup(video_id) → (название, канал) — для роликов, добавленных
         по ссылке без названия (в hub это rss.lookup_video).
         archive(video_id, комментарий, профиль) — ставит ролик в очередь
-        архива, как ссылка из Telegram; meta — профили качества."""
+        архива, как ссылка из Telegram; meta — профили качества;
+        pc_status() — домашний ПК: на связи ли и как достучаться до него
+        дома по Wi-Fi."""
         self.feed = feed
         self._tokens = [t.encode() for t in tokens if t]
         self.refresher = refresher
         self.lookup = lookup
         self.archive = archive
         self.meta = meta or {}
+        self.pc_status = pc_status
 
     def routes(self) -> list[web.RouteDef]:
         g = self._guarded
@@ -107,6 +114,7 @@ class AppApi:
             web.post("/api/feed/{video_id}/archive", g(self.to_archive)),
             web.post("/api/feed/{video_id}/cache/delete", g(self.cache_delete)),
             web.get("/api/cache", g(self.get_cache)),
+            web.get("/api/history", g(self.get_history)),
             web.get("/api/meta", g(self.get_meta)),
             web.get("/api/channels", g(self.get_channels)),
             web.post("/api/channels", g(self.subscribe)),
@@ -237,10 +245,14 @@ class AppApi:
         return web.json_response(item)
 
     async def get_cache(self, _request: web.Request) -> web.Response:
-        return web.json_response({
-            "items": self.feed.cached_items(),
-            **self.feed.cache_summary(),
-        })
+        body = {"items": self.feed.cached_items(), **self.feed.cache_summary()}
+        if self.pc_status is not None:
+            body["pc"] = self.pc_status()
+        return web.json_response(body)
+
+    async def get_history(self, request: web.Request) -> web.Response:
+        limit = int(_number(request.query.get("limit", 100), "limit"))
+        return web.json_response({"items": self.feed.history(limit)})
 
     async def get_meta(self, _request: web.Request) -> web.Response:
         return web.json_response(self.meta)

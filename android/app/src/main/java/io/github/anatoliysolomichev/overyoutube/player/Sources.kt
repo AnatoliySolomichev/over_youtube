@@ -16,6 +16,7 @@ import androidx.media3.exoplayer.dash.manifest.DashManifestParser
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.youtube.NewPipeDownloader
 import io.github.anatoliysolomichev.overyoutube.youtube.Playable
 import java.io.ByteArrayInputStream
@@ -94,6 +95,22 @@ object Sources {
         val video = p.video ?: return audio
         // Первым — видео: его MediaItem плеер покажет в уведомлении.
         return MergingMediaSource(true, streamSource(video, p, meta), audio)
+    }
+
+    /** Копия с домашнего ПК: обычный mp4 по HTTP — без NewPipe и без YouTube. */
+    fun pcSource(url: String, item: FeedItem): MediaSource {
+        val mediaItem = MediaItem.Builder()
+            .setMediaId(item.videoId)
+            .setUri(url)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(item.title)
+                    .setArtist(item.channelTitle)
+                    .setArtworkUri(item.thumbnail.ifEmpty { null }?.toUri())
+                    .build()
+            )
+            .build()
+        return ProgressiveMediaSource.Factory(PcLink.dataSourceFactory()).createMediaSource(mediaItem)
     }
 
     private fun streamSource(stream: Stream, p: Playable, meta: MediaMetadata): MediaSource {

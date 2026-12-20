@@ -77,6 +77,7 @@ fun FeedScreen(
     vm: FeedViewModel = viewModel(),
     onOpenPc: () -> Unit = {},
     onOpenPlayer: () -> Unit = {},
+    onOpenHistory: () -> Unit = {},
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -173,6 +174,9 @@ fun FeedScreen(
                         TextButton(onClick = onOpenPc) {
                             Text(if (pc.undecided > 0) "ПК · ${pc.undecided}" else "ПК")
                         }
+                    }
+                    IconButton(onClick = onOpenHistory) {
+                        Icon(Icons.History, contentDescription = "История")
                     }
                     IconButton(onClick = { vm.load(pulled = true) }) {
                         Icon(Icons.Refresh, contentDescription = "Обновить")
@@ -323,7 +327,7 @@ private fun SwipeToMark(
 }
 
 @Composable
-private fun SwipeHint(color: Color, icon: ImageVector, label: String, alignment: Alignment) {
+internal fun SwipeHint(color: Color, icon: ImageVector, label: String, alignment: Alignment) {
     Box(
         Modifier.fillMaxSize().background(color).padding(horizontal = 24.dp),
         contentAlignment = alignment,
@@ -450,9 +454,14 @@ internal fun ItemMenu(
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onShare: () -> Unit,
-    onArchive: () -> Unit,
+    /** null — ролик уже в архиве. */
+    onArchive: (() -> Unit)?,
     /** Только если ролик лежит на ПК. */
     onDeletePc: (() -> Unit)? = null,
+    /** Своим плеером — там, где нажатие на ролик открывает меню. */
+    onPlay: (() -> Unit)? = null,
+    /** История: снова непросмотренный, в ленту. */
+    onRestore: (() -> Unit)? = null,
     // Пункты ленты; на экране «На ПК» их нет.
     onMark: ((String) -> Unit)? = null,
     onMove: ((Int?) -> Unit)? = null,
@@ -473,6 +482,7 @@ internal fun ItemMenu(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
             )
+            if (onPlay != null) MenuEntry(Icons.Play, "Смотреть", then(onPlay))
             MenuEntry(Icons.Play, "Открыть в YouTube", then(onOpen))
             if (onMove != null) {
                 MenuEntry(Icons.ArrowUp, "Отложить в самый верх", then { onMove(null) })
@@ -490,8 +500,9 @@ internal fun ItemMenu(
                     }
                 }
             }
-            MenuEntry(Icons.Archive, "В архив…", then(onArchive))
+            if (onArchive != null) MenuEntry(Icons.Archive, "В архив…", then(onArchive))
             if (onDeletePc != null) MenuEntry(Icons.Trash, "Удалить с ПК", then(onDeletePc))
+            if (onRestore != null) MenuEntry(Icons.ArrowUp, "Вернуть в ленту", then(onRestore))
             if (onMark != null) {
                 MenuEntry(Icons.Check, "Просмотрено", then { onMark("watched") })
                 MenuEntry(Icons.Close, "Не интересно", then { onMark("dismissed") })

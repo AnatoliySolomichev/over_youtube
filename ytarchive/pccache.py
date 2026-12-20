@@ -112,9 +112,16 @@ def remove(video_id: str, cfg: Config) -> int:
     root = cfg.feed_cache.dir
     freed = 0
     for path in files_of(root, video_id):
-        freed += path.stat().st_size
-        path.unlink()
+        try:
+            size = path.stat().st_size
+            path.unlink()
+        except FileNotFoundError:
+            continue  # уже стёрт — например, вторым удалением подряд
+        freed += size
         parent = path.parent
-        if parent != root and parent.is_relative_to(root) and not any(parent.iterdir()):
-            parent.rmdir()  # опустевшая папка канала
+        try:
+            if parent != root and parent.is_relative_to(root) and not any(parent.iterdir()):
+                parent.rmdir()  # опустевшая папка канала
+        except OSError:
+            pass  # в папку как раз что-то легло — пусть лежит
     return freed

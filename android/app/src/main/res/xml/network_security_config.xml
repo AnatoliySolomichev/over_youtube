@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Только HTTPS. Отладочная сборка подменяет этот файл своим (src/debug). -->
+<!-- Обычный HTTP разрешён ради одного: домашний ПК отдаёт ролики по Wi-Fi без
+     HTTPS, а его адрес в домашней сети заранее не известен (роутер может выдать
+     другой), поэтому перечислить его здесь нельзя. Сервер — всегда HTTPS: так
+     задан его адрес при сборке. Ключ ПК приложение шлёт только на адреса
+     домашней сети (PcLink.isHomeAddress), в интернет — никогда. -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>
