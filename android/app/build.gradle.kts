@@ -25,6 +25,10 @@ fun localProp(key: String): String =
         throw GradleException("Нет $key в android/local.properties — см. android/README.md")
     }
 
+/** Необязательное: нет — пусто. */
+fun optionalProp(key: String): String =
+    (providers.gradleProperty(key).orNull ?: localProps.getProperty(key))?.trim().orEmpty()
+
 android {
     namespace = "io.github.anatoliysolomichev.overyoutube"
     compileSdk = 37
@@ -33,11 +37,15 @@ android {
         applicationId = "io.github.anatoliysolomichev.overyoutube"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.7"
+        versionCode = 8
+        versionName = "0.8"
 
         buildConfigField("String", "SERVER_URL", "\"${localProp("overyoutube.server").trimEnd('/')}\"")
         buildConfigField("String", "API_TOKEN", "\"${localProp("overyoutube.token")}\"")
+        // Без сервера: ключ домашнего ПК ([agent].lan_key) и где ПК искать
+        // сначала (дальше приложение само ищет его в домашней сети).
+        buildConfigField("String", "PC_KEY", "\"${optionalProp("overyoutube.pc_key")}\"")
+        buildConfigField("String", "PC_URL", "\"${optionalProp("overyoutube.pc").trimEnd('/')}\"")
     }
 
     buildTypes {

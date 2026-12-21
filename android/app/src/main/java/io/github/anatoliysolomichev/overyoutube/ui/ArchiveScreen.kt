@@ -118,7 +118,7 @@ fun ArchiveScreen(vm: FeedViewModel, onBack: () -> Unit, initialQuery: String? =
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
-                        label = { Text("Найти: ссылка на ролик или слова") },
+                        label = { Text("Ссылка на ролик или слова") },
                         singleLine = true,
                         leadingIcon = { Icon(Icons.Search, contentDescription = null) },
                         trailingIcon = {

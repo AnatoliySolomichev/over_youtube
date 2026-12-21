@@ -84,6 +84,7 @@ fun FeedScreen(
     onOpenTags: () -> Unit = {},
     onOpenArchive: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    onOpenChannels: () -> Unit = {},
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -101,6 +102,8 @@ fun FeedScreen(
         vm.load()
         onPauseOrDispose { }
     }
+    // Подписки — для «Подписаться / Отписаться» в меню ролика.
+    LaunchedEffect(Unit) { if (vm.state.value.channels == null) vm.loadChannels() }
 
     LaunchedEffect(Unit) {
         vm.events.collect { event ->
@@ -143,6 +146,16 @@ fun FeedScreen(
                         if (result == SnackbarResult.ActionPerformed) onOpenArchive()
                     }
                     is FeedViewModel.Event.Message -> snackbar.showSnackbar(event.text)
+                    is FeedViewModel.Event.Unsubscribed -> {
+                        val result = snackbar.showSnackbar(
+                            "Отписался: ${event.channel.title.ifEmpty { event.channel.channelId }}",
+                            actionLabel = "Вернуть",
+                            duration = SnackbarDuration.Long,
+                        )
+                        if (result == SnackbarResult.ActionPerformed) {
+                            vm.subscribe(event.channel.channelId, event.channel.title)
+                        }
+                    }
                     is FeedViewModel.Event.Restored -> Unit
                 }
             }
@@ -220,6 +233,11 @@ fun FeedScreen(
                                 onClick = { overflow = false; onOpenTags() },
                             )
                             DropdownMenuItem(
+                                text = { Text("Подписки") },
+                                leadingIcon = { Icon(Icons.Check, contentDescription = null) },
+                                onClick = { overflow = false; onOpenChannels() },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Настройки") },
                                 leadingIcon = { Icon(Icons.Settings, contentDescription = null) },
                                 onClick = { overflow = false; onOpenSettings() },
@@ -287,6 +305,7 @@ fun FeedScreen(
             onRemove = { vm.mark(item) },
             onMove = { vm.move(item, it) },
             onRemoveOlder = { confirmOlder = item },
+            channel = channelAction(vm, state, item),
         )
     }
 
@@ -544,6 +563,8 @@ internal fun ItemMenu(
     onAddToFeed: (() -> Unit)? = null,
     /** «Удалить» — в историю (из ленты, из «Загрузок»). */
     onRemove: (() -> Unit)? = null,
+    /** «Подписаться на канал» или «Отписаться от канала». */
+    channel: Pair<String, () -> Unit>? = null,
     // Пункты ленты; на экране «На ПК» их нет.
     onMove: ((Int?) -> Unit)? = null,
     onRemoveOlder: (() -> Unit)? = null,
@@ -590,8 +611,24 @@ internal fun ItemMenu(
             if (onRestore != null) MenuEntry(Icons.ArrowUp, "Вернуть в ленту", then(onRestore))
             if (onRemove != null) MenuEntry(Icons.Close, "Удалить", then(onRemove))
             if (onRemoveOlder != null) MenuEntry(Icons.Close, "Удалить всё ниже", then(onRemoveOlder))
+            channel?.let { (label, action) -> MenuEntry(Icons.Check, label, then(action)) }
             MenuEntry(Icons.Share, "Поделиться", then(onShare))
         }
+    }
+}
+
+/** Подписан на канал ролика — «Отписаться», нет — «Подписаться»; канал не
+ *  известен — ничего. */
+internal fun channelAction(vm: FeedViewModel, state: FeedViewModel.UiState, item: FeedItem): Pair<String, () -> Unit>? {
+    val id = item.channelId?.takeIf { it.startsWith("UC") } ?: return null
+    val name = item.channelTitle.orEmpty()
+    if (state.channels == null) return null
+    return if (id in state.subscribed) {
+        "Отписаться от канала ${name.ifEmpty { "" }}".trim() to {
+            vm.unsubscribe(state.channels.first { it.channelId == id })
+        }
+    } else {
+        "Подписаться на канал ${name.ifEmpty { "" }}".trim() to { vm.subscribe(id, name) }
     }
 }
 

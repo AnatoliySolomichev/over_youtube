@@ -7,8 +7,13 @@ import androidx.lifecycle.viewModelScope
 import io.github.anatoliysolomichev.overyoutube.data.AddBody
 import io.github.anatoliysolomichev.overyoutube.data.Api
 import io.github.anatoliysolomichev.overyoutube.data.ArchiveBody
+import io.github.anatoliysolomichev.overyoutube.AppSettings
 import io.github.anatoliysolomichev.overyoutube.data.ArchiveOverview
 import io.github.anatoliysolomichev.overyoutube.data.CacheResponse
+import io.github.anatoliysolomichev.overyoutube.data.Channel
+import io.github.anatoliysolomichev.overyoutube.data.FeedResponse
+import io.github.anatoliysolomichev.overyoutube.data.SubscribeBody
+import io.github.anatoliysolomichev.overyoutube.local.PcAgent
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.data.MergeBody
 import io.github.anatoliysolomichev.overyoutube.data.Meta
@@ -57,7 +62,12 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         val meta: Meta = Meta(listOf("360p", "480p", "720p", "audio", "text")),
         /** Экран «Архив»: задания, ПК и его диск; null — ещё не загружено. */
         val archive: ArchiveOverview? = null,
-    )
+        /** Подписки; null — ещё не загружены. */
+        val channels: List<Channel>? = null,
+    ) {
+        /** На какие каналы подписан — для «Подписаться» / «Отписаться» в меню. */
+        val subscribed: Set<String> get() = channels.orEmpty().mapTo(HashSet()) { it.channelId }
+    }
 
     sealed interface Event {
         /** Отметили ролик — можно отменить. previous — состояние до отметки. */
@@ -67,6 +77,8 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         data class Restored(val videoId: String) : Event
         /** С ПК новости: не скачалось, архиву пора на диск. more — сколько ещё. */
         data class Notify(val notice: Notice, val more: Int) : Event
+        /** Отписался — можно вернуть. */
+        data class Unsubscribed(val channel: Channel) : Event
     }
 
     private val _state = MutableStateFlow(UiState())
@@ -90,23 +102,43 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
     fun load(pulled: Boolean = false) {
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
-            if (pulled) {
-                _state.update { it.copy(refreshing = true) }
-                runCatching { Api.feed.refresh() }
-            }
-            fetch()
+            val local = AppSettings.serverless.value
+            if (pulled) _state.update { it.copy(refreshing = true) }
+            // Без сервера каналы проверяет сам телефон: при каждом открытии — те,
+            // кому пора; потянул ленту — все сразу.
+            if (pulled || local) runCatching { Api.feed.refresh(all = if (pulled) 1 else null) }
+            var response = fetch(pulled)
             checkNotices()
-            if (pulled) {
-                // Обход идёт в фоне; самое свежее обычно приезжает за полминуты.
-                delay(20_000)
-                fetch()
+            if (local) PcAgent.syncSoon()
+            // Обход идёт в фоне: новое подтягиваем, пока он не кончится.
+            var waited = 0
+            while (response?.refreshing == true && waited < 180) {
+                delay(3_000)
+                waited += 3
+                response = fetch(pulled)
             }
+            if (pulled) _state.update { it.copy(refreshing = false) }
         }
     }
 
-    private suspend fun fetch() {
-        try {
-            val response = Api.feed.feed()
+    /** Режим сменился (сервер ↔ телефон): всё заново. */
+    fun reset() {
+        loadJob?.cancel()
+        _state.value = UiState()
+        metaLoaded = false
+        load()
+    }
+
+    /** pulled — ленту потянули: крутилка, пока идёт обход. */
+    private suspend fun fetch(pulled: Boolean = false): FeedResponse? {
+        val response = try {
+            Api.feed.feed()
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            _state.update { it.copy(loading = false, refreshing = false, error = Api.describe(e)) }
+            return null
+        }
+        run {
             _state.update { old ->
                 val known = old.items.mapTo(HashSet()) { it.videoId }
                 // С пустой ленты «новым» считать нечего: это первая загрузка или
@@ -116,17 +148,58 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                 old.copy(
                     items = response.items,
                     loading = false,
-                    refreshing = false,
+                    refreshing = pulled && response.refreshing,
                     error = null,
                     fresh = old.fresh.intersect(response.items.mapTo(HashSet()) { it.videoId }) + fresh,
                 )
             }
-        } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
-            _state.update { it.copy(loading = false, refreshing = false, error = Api.describe(e)) }
-            return
         }
         loadPc()
+        return response
+    }
+
+    // --- подписки --------------------------------------------------------------
+
+    fun loadChannels() {
+        viewModelScope.launch {
+            try {
+                val channels = Api.feed.channels().channels
+                _state.update { it.copy(channels = channels) }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (_state.value.channels == null) _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    fun subscribe(channelId: String, title: String) {
+        viewModelScope.launch {
+            try {
+                val added = Api.feed.subscribe(SubscribeBody(channelId = channelId, title = title)).added
+                _events.emit(Event.Message(
+                    if (added) "Подписка: ${title.ifEmpty { channelId }} — ролики появятся с обходом"
+                    else "Уже подписан: ${title.ifEmpty { channelId }}"
+                ))
+                loadChannels()
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    /** Отписка: ролики канала из ленты прячутся, но не пропадают — вернутся
+     *  вместе с подпиской. */
+    fun unsubscribe(channel: Channel) {
+        viewModelScope.launch {
+            try {
+                Api.feed.unsubscribe(channel.channelId)
+                _state.update { s -> s.copy(channels = s.channels?.filterNot { it.channelId == channel.channelId }) }
+                _events.emit(Event.Unsubscribed(channel))
+                fetch()
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
     }
 
     /** Что лежит на ПК — для кнопки «ПК» и её экрана; заодно где ПК дома. */

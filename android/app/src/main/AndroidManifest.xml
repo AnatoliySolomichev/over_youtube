@@ -16,6 +16,7 @@
 
     <!-- allowBackup выключен: в сборке токен, ему нечего делать в облачных копиях. -->
     <application
+        android:name=".OverYouTubeApp"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"

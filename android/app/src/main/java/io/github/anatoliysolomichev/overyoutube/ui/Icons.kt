@@ -59,6 +59,28 @@ object Icons {
         moveTo(18f, 6f); lineTo(18f, 18f)
     }
 
+    /** Две стрелки влево — назад на 10 секунд. */
+    val Rewind = icon("rewind") {
+        moveTo(11f, 6f); lineTo(4f, 12f); lineTo(11f, 18f); close()
+        moveTo(20f, 6f); lineTo(13f, 12f); lineTo(20f, 18f); close()
+    }
+
+    /** Уголки наружу — во весь экран. */
+    val Fullscreen = icon("fullscreen") {
+        moveTo(4f, 9f); lineTo(4f, 4f); lineTo(9f, 4f)
+        moveTo(15f, 4f); lineTo(20f, 4f); lineTo(20f, 9f)
+        moveTo(20f, 15f); lineTo(20f, 20f); lineTo(15f, 20f)
+        moveTo(9f, 20f); lineTo(4f, 20f); lineTo(4f, 15f)
+    }
+
+    /** Уголки внутрь — выйти из полного экрана. */
+    val FullscreenExit = icon("fullscreen-exit") {
+        moveTo(4f, 9f); lineTo(9f, 9f); lineTo(9f, 4f)
+        moveTo(15f, 4f); lineTo(15f, 9f); lineTo(20f, 9f)
+        moveTo(20f, 15f); lineTo(15f, 15f); lineTo(15f, 20f)
+        moveTo(9f, 20f); lineTo(9f, 15f); lineTo(4f, 15f)
+    }
+
     val Moon = icon("moon") {
         moveTo(19f, 14.5f)
         arcToRelative(7.5f, 7.5f, 0f, true, true, -9.5f, -9.5f)

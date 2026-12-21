@@ -1,6 +1,8 @@
 package io.github.anatoliysolomichev.overyoutube.data
 
+import io.github.anatoliysolomichev.overyoutube.AppSettings
 import io.github.anatoliysolomichev.overyoutube.BuildConfig
+import io.github.anatoliysolomichev.overyoutube.local.LocalHub
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.SerialName
@@ -206,11 +208,12 @@ data class AddBody(
     @SerialName("channel_title") val channelTitle: String? = null,
     val duration: Int? = null,
     @SerialName("is_short") val isShort: Boolean? = null,
+    @SerialName("channel_id") val channelId: String? = null,
 ) {
     companion object {
         fun of(item: FeedItem) = AddBody(
             videoId = item.videoId, title = item.title, channelTitle = item.channelTitle,
-            duration = item.duration, isShort = item.isShort,
+            duration = item.duration, isShort = item.isShort, channelId = item.channelId,
         )
     }
 }
@@ -244,6 +247,38 @@ data class DeleteTagResponse(val ok: Boolean = false, val videos: Int = 0)
 @Serializable
 data class RefreshResponse(val started: Boolean = false)
 
+/** Подписка — как её отдаёт сервер (GET /api/channels). */
+@Serializable
+data class Channel(
+    @SerialName("channel_id") val channelId: String,
+    val title: String = "",
+    @SerialName("subscribed_at") val subscribedAt: Double? = null,
+    val source: String? = null,
+    @SerialName("checked_at") val checkedAt: Double? = null,
+    @SerialName("ok_at") val okAt: Double? = null,
+    /** Последняя ошибка RSS; null — после удачи. */
+    val error: String? = null,
+    @SerialName("fail_count") val failCount: Int = 0,
+    /** Непросмотренных роликов канала в ленте. */
+    val unwatched: Int = 0,
+)
+
+@Serializable
+data class ChannelsResponse(val channels: List<Channel> = emptyList())
+
+@Serializable
+data class SubscribeBody(
+    @SerialName("channel_id") val channelId: String? = null,
+    val url: String? = null,
+    val title: String? = null,
+)
+
+@Serializable
+data class SubscribeResponse(
+    @SerialName("channel_id") val channelId: String = "",
+    val added: Boolean = false,
+)
+
 interface FeedApi {
     @GET("api/feed")
     suspend fun feed(@Query("shorts") shorts: Int = 1): FeedResponse
@@ -263,8 +298,9 @@ interface FeedApi {
     @POST("api/feed/mark-older")
     suspend fun markOlder(@Body body: MarkOlderBody): MarkedResponse
 
+    /** all = 1 — обойти все каналы сразу (потянули ленту); иначе — кому пора. */
     @POST("api/refresh")
-    suspend fun refresh(): RefreshResponse
+    suspend fun refresh(@Query("all") all: Int? = null): RefreshResponse
 
     @POST("api/feed/{id}/archive")
     suspend fun archive(@Path("id") videoId: String, @Body body: ArchiveBody): FeedItem
@@ -315,15 +351,28 @@ interface FeedApi {
 
     @GET("api/meta")
     suspend fun meta(): Meta
+
+    @GET("api/channels")
+    suspend fun channels(): ChannelsResponse
+
+    @POST("api/channels")
+    suspend fun subscribe(@Body body: SubscribeBody): SubscribeResponse
+
+    @DELETE("api/channels/{id}")
+    suspend fun unsubscribe(@Path("id") channelId: String): SubscribeResponse
 }
 
 object Api {
-    private val json = Json {
+    internal val json = Json {
         ignoreUnknownKeys = true
         explicitNulls = false
     }
 
-    val feed: FeedApi by lazy {
+    /** Лента: на телефоне (без сервера) или на сервере — как выбрано в настройках. */
+    val feed: FeedApi get() = if (AppSettings.serverless.value) LocalHub else server
+
+    /** Сам сервер — и для переезда с него на телефон. */
+    val server: FeedApi by lazy {
         val client = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 chain.proceed(

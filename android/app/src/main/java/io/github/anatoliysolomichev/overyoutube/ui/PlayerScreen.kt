@@ -128,8 +128,9 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
 
     if (fullscreen) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            VideoSurface(Modifier.fillMaxSize(), controls = true,
-                fullscreen = true, onFullscreen = { fullscreen = it })
+            VideoSurface(Modifier.fillMaxSize(), controls = false)
+            PlayerOverlay(state, fullscreen = true, onFullscreen = { fullscreen = it },
+                onMinimize = onBack, modifier = Modifier.fillMaxSize())
             SkipNotice(state.skipped, Modifier.align(Alignment.TopEnd).padding(16.dp))
         }
         return
@@ -148,12 +149,12 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             // Вертикальный ролик — в квадрате, а не крошкой посреди полосы 16:9.
             val boxAspect = (state.videoAspect ?: (16f / 9f)).coerceIn(1f, 16f / 9f)
-            VideoSurface(
-                Modifier.fillMaxWidth().aspectRatio(boxAspect).background(Color.Black),
-                controls = true,
-                fullscreen = false,
-                onFullscreen = { fullscreen = it },
-            )
+            Box(Modifier.fillMaxWidth().aspectRatio(boxAspect).background(Color.Black)) {
+                VideoSurface(Modifier.fillMaxSize(), controls = false)
+                // Свайп вниз — свернуть в плавающее окно, как у YouTube.
+                PlayerOverlay(state, fullscreen = false, onFullscreen = { fullscreen = it },
+                    onMinimize = onBack, modifier = Modifier.fillMaxSize())
+            }
             if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
 
             val item = state.current
@@ -266,6 +267,7 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
                 PlayerController.playNow(context, other)
             },
             onAddToFeed = { vm.addToFeed(other) },
+            channel = channelAction(vm, vm.state.value, other),
             onSomeday = { somedayFor = other },
             onArchive = { onArchive(other) },
             onOpen = { openInYouTube(context, other) },
@@ -288,24 +290,14 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
  */
 @Composable
 private fun PositionLine(state: PlayerController.State) {
-    var progress by remember { mutableStateOf(PlayerController.progressMs()) }
-    LaunchedEffect(state.current?.videoId) {
-        while (true) {
-            progress = PlayerController.progressMs()
-            delay(500)
-        }
-    }
-    val (positionMs, durationMs) = progress
+    val (playedMs, durationMs) = rememberProgress(state.current?.videoId)
+    // Тянут полосу — время показывает, куда перемотается.
+    var dragMs by remember { mutableStateOf<Long?>(null) }
+    val positionMs = dragMs ?: playedMs
     val duration = if (durationMs > 0) durationMs / 1000.0 else state.current?.duration?.toDouble() ?: 0.0
-    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp)) {
-        if (duration > 0) {
-            LinearProgressIndicator(
-                progress = { (positionMs / 1000.0 / duration).toFloat().coerceIn(0f, 1f) },
-                color = YOUTUBE_RED,
-                modifier = Modifier.fillMaxWidth().height(3.dp),
-            )
-        }
-        Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp)) {
+        if (durationMs > 0) RedScrubber(playedMs, durationMs, onDrag = { dragMs = it })
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (duration > 0) clockPair(positionMs / 1000.0, duration) else clock(positionMs / 1000.0),
                 style = MaterialTheme.typography.titleSmall,

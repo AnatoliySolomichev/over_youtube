@@ -88,6 +88,7 @@ object YouTube {
             FeedItem(
                 videoId = id,
                 title = item.name,
+                channelId = CHANNEL_IN_URL.find(item.uploaderUrl.orEmpty())?.groupValues?.get(1),
                 channelTitle = item.uploaderName,
                 duration = item.duration.takeIf { it > 0 }?.toInt(),
                 isShort = item.isShortFormContent,
@@ -95,6 +96,16 @@ object YouTube {
             )
         }
         .distinctBy { it.videoId }
+
+    private val CHANNEL_IN_URL = Regex("""/channel/(UC[A-Za-z0-9_-]{22})""")
+
+    /** Канал по ссылке любой формы (/@имя, /channel/UC…, /c/…): id и название.
+     *  Ходит в сеть. */
+    fun channel(url: String): Pair<String, String> {
+        init()
+        val info = org.schabi.newpipe.extractor.channel.ChannelInfo.getInfo(ServiceList.YouTube, url)
+        return info.id to info.name
+    }
 
     /** Высота из подписи качества: «720p60» → 720. */
     internal fun heightOf(stream: VideoStream): Int =

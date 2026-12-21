@@ -1,6 +1,9 @@
 package io.github.anatoliysolomichev.overyoutube.ui
 
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -13,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,6 +32,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -81,6 +87,8 @@ fun VideoSurface(
                 } else {
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                 }
+                // Догружается — крутилка поверх кадра; кнопки рисуем сами.
+                setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
             }
         },
         update = {
@@ -94,8 +102,10 @@ fun VideoSurface(
 
 /**
  * Плавающее окно с видео над лентой, историей и другими экранами: смотришь и
- * листаешь. Перетаскивается куда угодно; нажатие на видео — экран плеера,
- * крестик — остановить. Ролик без картинки (скачан звуком) — с обложкой.
+ * листаешь. Перетаскивается куда угодно, в том числе за край экрана: утащил
+ * больше чем на треть — окно прячется, остаётся полоска, за которую его
+ * вытаскивают (или нажатие на неё). Нажатие на видео — экран плеера, крестик —
+ * остановить. Ролик без картинки (скачан звуком) — с обложкой.
  */
 @Composable
 fun FloatingPlayer(state: PlayerController.State, onOpen: () -> Unit) {
@@ -112,21 +122,48 @@ fun FloatingPlayer(state: PlayerController.State, onOpen: () -> Unit) {
         // ролик, его закрывать не хочется.
         var x by rememberSaveable { mutableFloatStateOf(Float.NaN) }
         var y by rememberSaveable { mutableFloatStateOf(Float.NaN) }
+        var dragging by remember { mutableStateOf(false) }
         val defaultX = maxX - with(density) { 8.dp.toPx() }
         val defaultY = with(density) { 120.dp.toPx() }
-        fun currentX() = (if (x.isNaN()) defaultX else x).coerceIn(0f, maxX)
+        // За краем остаётся полоска шириной tab — за неё окно и вытаскивают.
+        val tab = with(density) { 28.dp.toPx() }
+        val widthPx = with(density) { width.toPx() }
+        val minX = -(widthPx - tab)
+        val maxParkX = maxX + widthPx - tab
+        fun currentX() = (if (x.isNaN()) defaultX else x).coerceIn(minX, maxParkX)
         fun currentY() = (if (y.isNaN()) defaultY else y).coerceIn(0f, maxY)
+        val parkedLeft = currentX() < 0f
+        val parkedRight = currentX() > maxX
+        val shownX by animateFloatAsState(
+            currentX(), animationSpec = if (dragging) snap() else spring(), label = "floating-x",
+        )
+        fun unpark() {
+            x = if (parkedLeft) 0f else maxX
+        }
         Surface(
             shape = RoundedCornerShape(12.dp),
             shadowElevation = 10.dp,
             tonalElevation = 3.dp,
             modifier = Modifier
-                .offset { IntOffset(currentX().roundToInt(), currentY().roundToInt()) }
+                .offset { IntOffset(shownX.roundToInt(), currentY().roundToInt()) }
                 .width(width)
                 .pointerInput(maxX, maxY) {
-                    detectDragGestures { change, drag ->
+                    detectDragGestures(
+                        onDragStart = { dragging = true },
+                        onDragEnd = {
+                            dragging = false
+                            val cx = currentX()
+                            // Больше чем на треть за краем — прячем, иначе — в пределы экрана.
+                            x = when {
+                                cx < -widthPx / 3 -> minX
+                                cx > maxX + widthPx / 3 -> maxParkX
+                                else -> cx.coerceIn(0f, maxX)
+                            }
+                        },
+                        onDragCancel = { dragging = false },
+                    ) { change, drag ->
                         change.consume()
-                        x = (currentX() + drag.x).coerceIn(0f, maxX)
+                        x = (currentX() + drag.x).coerceIn(minX, maxParkX)
                         y = (currentY() + drag.y).coerceIn(0f, maxY)
                     }
                 },
@@ -147,8 +184,17 @@ fun FloatingPlayer(state: PlayerController.State, onOpen: () -> Unit) {
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
-                    // Нажатие — к плееру; само видео касаний не получает.
-                    Box(Modifier.matchParentSize().clickable(onClick = onOpen))
+                    // Нажатие — к плееру, а спрятанное за край — вытащить.
+                    Box(Modifier.matchParentSize().clickable { if (parkedLeft || parkedRight) unpark() else onOpen() })
+                    if (parkedLeft || parkedRight) {
+                        Text(
+                            if (parkedLeft) "›" else "‹",
+                            color = Color.White,
+                            style = MaterialTheme.typography.headlineMedium,
+                            modifier = Modifier.align(if (parkedLeft) Alignment.CenterEnd else Alignment.CenterStart)
+                                .padding(horizontal = 8.dp),
+                        )
+                    }
                     if (state.loading) {
                         LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth())
                     }

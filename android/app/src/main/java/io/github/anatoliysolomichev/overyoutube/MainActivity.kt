@@ -29,6 +29,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
+import io.github.anatoliysolomichev.overyoutube.local.LocalWorker
+import io.github.anatoliysolomichev.overyoutube.ui.ChannelsScreen
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import io.github.anatoliysolomichev.overyoutube.someday.Someday
 import io.github.anatoliysolomichev.overyoutube.ui.ArchiveDialogFor
@@ -74,10 +76,26 @@ class MainActivity : ComponentActivity() {
             }
         }
         lifecycleScope.launch { AppSettings.screenOn.collect { updateScreenOn() } }
+        // Лента на телефоне — каналы проверяются и в фоне, раз в полчаса.
+        lifecycleScope.launch {
+            AppSettings.serverless.collect { on ->
+                if (on) LocalWorker.schedule(this@MainActivity) else LocalWorker.cancel(this@MainActivity)
+            }
+        }
         setContent {
             OverYouTubeTheme {
                 val vm: FeedViewModel = viewModel()
                 val player by PlayerController.state.collectAsStateWithLifecycle()
+                // Сменили, где живёт лента (сервер ↔ телефон), — всё заново.
+                val serverless by AppSettings.serverless.collectAsStateWithLifecycle()
+                var mode by remember { mutableStateOf(serverless) }
+                LaunchedEffect(serverless) {
+                    if (serverless != mode) {
+                        mode = serverless
+                        vm.reset()
+                    }
+                }
+                var channelsBack by rememberSaveable { mutableStateOf("feed") }
                 var screen by rememberSaveable { mutableStateOf("feed") }
                 // Куда вернуться из плеера: в ленту, на «На ПК», в историю, в «Загрузки».
                 var playerBack by rememberSaveable { mutableStateOf("feed") }
@@ -123,7 +141,11 @@ class MainActivity : ComponentActivity() {
                             )
                             "tags" -> TagsScreen(vm, onBack = { screen = "feed" })
                             "archive" -> ArchiveScreen(vm, onBack = { screen = "feed" }, initialQuery = archiveQuery)
-                            "settings" -> SettingsScreen(onBack = { screen = "feed" })
+                            "settings" -> SettingsScreen(
+                                onBack = { screen = "feed" },
+                                onOpenChannels = { channelsBack = "settings"; screen = "channels" },
+                            )
+                            "channels" -> ChannelsScreen(vm, onBack = { screen = channelsBack })
                             "player" -> PlayerScreen(
                                 vm,
                                 onBack = { screen = playerBack },
@@ -138,6 +160,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenTags = { screen = "tags" },
                                 onOpenArchive = { archiveQuery = null; screen = "archive" },
                                 onOpenSettings = { screen = "settings" },
+                                onOpenChannels = { channelsBack = "feed"; screen = "channels" },
                             )
                         }
                     }

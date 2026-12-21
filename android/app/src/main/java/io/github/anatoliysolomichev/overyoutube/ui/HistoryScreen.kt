@@ -1,7 +1,13 @@
 package io.github.anatoliysolomichev.overyoutube.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.FilterChip
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -44,6 +50,8 @@ fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
     val snackbar = remember { SnackbarHostState() }
     var menuFor by remember { mutableStateOf<FeedItem?>(null) }
     var archiveFor by remember { mutableStateOf<FeedItem?>(null) }
+    // Удалил случайно и не успел «Отменить» — «Удалённые», и «Вернуть в ленту».
+    var filter by rememberSaveable { mutableStateOf("all") }
 
     BackHandler(onBack = onBack)
     LaunchedEffect(Unit) { vm.loadHistory() }
@@ -94,7 +102,35 @@ fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
                     modifier = Modifier.align(Alignment.Center).padding(32.dp),
                 )
                 else -> LazyColumn(Modifier.fillMaxSize()) {
-                    items(history, key = { it.videoId }) { item ->
+                    item(key = "filter") {
+                        Row(
+                            Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            for ((key, label) in HISTORY_FILTERS) {
+                                FilterChip(selected = filter == key, onClick = { filter = key }, label = { Text(label) })
+                            }
+                        }
+                    }
+                    val shown = history.filter { item ->
+                        when (filter) {
+                            "dismissed" -> item.state == "dismissed"
+                            "watched" -> item.state == "watched"
+                            "archive" -> item.inArchive || item.archive != null
+                            else -> true
+                        }
+                    }
+                    if (shown.isEmpty()) {
+                        item(key = "empty") {
+                            Text(
+                                "Здесь пусто.",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(24.dp),
+                            )
+                        }
+                    }
+                    items(shown, key = { it.videoId }) { item ->
                         VideoRow(
                             item = item,
                             fresh = false,
@@ -129,6 +165,10 @@ fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
 
     archiveFor?.let { item -> ArchiveDialogFor(vm, item) { archiveFor = null } }
 }
+
+private val HISTORY_FILTERS = listOf(
+    "all" to "Всё", "dismissed" to "Удалённые", "watched" to "Досмотренные", "archive" to "В архиве",
+)
 
 /** «просмотрено · 5 мин назад · в архиве · на ПК». */
 private fun historyNote(item: FeedItem): String {
