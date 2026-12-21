@@ -158,21 +158,41 @@ class HubTest(AioHTTPTestCase):
         resp = await self.client.post("/api/tags/merge", headers=APP,
                                       json={"from": "лож", "into": "ложь"})
         self.assertEqual((await resp.json())["videos"], 1)
+        # Удаление прячет тег из подсказок, а ролики, где он стоит, не трогает.
         resp = await self.client.delete("/api/tags/тест_связи", headers=APP)
-        self.assertEqual(resp.status, 409)                     # стоит у ролика
-        resp = await self.client.delete("/api/tags/тест_связи?force=1", headers=APP)
-        self.assertEqual((await resp.json())["videos"], 1)
+        self.assertEqual(await resp.json(), {"ok": True, "videos": 1})
 
         resp = await self.client.get(f"/api/feed/{vid(1)}/note", headers=APP)
-        self.assertEqual((await resp.json())["comment"], "Маск лжёт.\n#антисоветизм #ложь")
+        self.assertEqual((await resp.json())["comment"],
+                         "Маск лжёт.\n#антисоветизм #ложь #тест_связи")
         resp = await self.client.get("/api/tags", headers=APP)
         self.assertEqual({t["tag"] for t in (await resp.json())["tags"]}, {"антисоветизм", "ложь"})
-        # Слияние и удаление — тоже правки: notes.md на ПК перепишется.
+        # Слияние — правка: notes.md на ПК перепишется; удаление — не правка.
         [sent] = (await self.claim())["notes"]
-        self.assertEqual(sent["tags"], ["антисоветизм", "ложь"])
-        # Старое имя набрано по привычке — встаёт новое.
-        await self.client.post(f"/api/feed/{vid(2)}/archive", headers=APP, json={"comment": "#лож"})
-        self.assertEqual(self.db.video_tags(vid(2)), ["ложь"])
+        self.assertEqual(sent["tags"], ["антисоветизм", "ложь", "тест_связи"])
+        # Старое имя набрано по привычке — встаёт новое; спрятанный тег набрали
+        # снова — он опять в подсказках.
+        await self.client.post(f"/api/feed/{vid(2)}/archive", headers=APP,
+                               json={"comment": "#лож #тест_связи"})
+        self.assertEqual(self.db.video_tags(vid(2)), ["ложь", "тест_связи"])
+        resp = await self.client.get("/api/tags", headers=APP)
+        self.assertIn("тест_связи", {t["tag"] for t in (await resp.json())["tags"]})
+
+    async def test_search_archive_by_link_or_words(self):
+        await self.client.post(f"/api/feed/{vid(1)}/archive", headers=APP,
+                               json={"comment": "Хорошая лекция #История"})
+        await self.client.post(f"/api/feed/{vid(3)}/archive", headers=APP, json={})
+
+        async def search(q):
+            resp = await self.client.get("/api/archive", headers=APP, params={"q": q})
+            return [t["video_id"] for t in (await resp.json())["tasks"]]
+
+        self.assertEqual(await search(f"https://youtu.be/{vid(3)}"), [vid(3)])
+        self.assertEqual(await search(f"youtube.com/watch?v={vid(1)}&t=40s"), [vid(1)])
+        self.assertEqual(await search(vid(1)), [vid(1)])
+        self.assertEqual(await search(f"https://youtu.be/{vid(2)}"), [])   # не в архиве
+        self.assertEqual(await search("лекция #история"), [vid(1)])
+        self.assertEqual(await search("ролик 3"), [vid(3)])                # по названию
 
     async def test_archive_screen_and_backup(self):
         await self.client.post(f"/api/feed/{vid(1)}/archive", headers=APP, json={"comment": "#a"})
@@ -212,6 +232,20 @@ class HubTest(AioHTTPTestCase):
             resp = await self.client.post("/api/archive/backup", headers=APP)
             self.assertEqual((await resp.json())["archive_connected"], False)
         self.assertEqual((await self.claim())["commands"], ["backup"])   # одно поручение
+
+    async def test_old_tasks_get_titles(self):
+        # Задание из Telegram: ролика нет ни в ленте, ни в отчётах ПК.
+        self.db.enqueue("https://youtu.be/" + vid(9), video_id=vid(9), profile="audio")
+
+        async def lookup(video_id):
+            return ("Старый ролик", "Старый канал") if video_id == vid(9) else None
+
+        with mock.patch("ytarchive.rss.lookup_video", lookup):
+            await self.hub.backfill_titles()
+        resp = await self.client.get("/api/archive", headers=APP, params={"q": "старый"})
+        [task] = (await resp.json())["tasks"]
+        self.assertEqual((task["video_id"], task["title"], task["channel_title"]),
+                         (vid(9), "Старый ролик", "Старый канал"))
 
     async def test_app_cannot_use_agent_routes(self):
         resp = await self.client.get("/tasks", headers=APP)

@@ -87,6 +87,16 @@ def strip_video_links(text: str) -> str:
     return "\n".join(line.strip() for line in stripped.splitlines()).strip()
 
 
+def find_video_id(text: str) -> str | None:
+    """id ролика из того, что вставили в поиск: ссылка любой формы, в том
+    числе без https://, или сам id."""
+    text = (text or "").strip()
+    if is_video_id(text):
+        return text
+    found = extract(text if "://" in text else "https://" + text)
+    return found[0][0] if found else None
+
+
 def extract(text: str) -> list[tuple[str, str]]:
     """Все ролики из текста: пары (video_id, канонический url), без повторов."""
     found: list[tuple[str, str]] = []

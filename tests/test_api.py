@@ -278,8 +278,10 @@ class ApiTest(AioHTTPTestCase):
         tags = {t["tag"] for t in (await resp.json())["tags"]}
         self.assertEqual(tags, {"наука", "война", "конспирология", "ложь"})
 
+        # Стоит у ролика — прячется из подсказок, а у ролика остаётся.
         resp = await self.client.delete("/api/tags/ложь", headers=AUTH)
-        self.assertEqual(resp.status, 409)                     # стоит у ролика
+        self.assertEqual(await resp.json(), {"ok": True, "videos": 1})
+        self.assertEqual(self.db.video_tags(vid(1)), ["ложь"])
         resp = await self.client.delete("/api/tags/наука", headers=AUTH)
         self.assertEqual(resp.status, 200)
         resp = await self.client.delete("/api/tags/нет_такого", headers=AUTH)

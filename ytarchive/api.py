@@ -24,14 +24,15 @@
     POST   /api/import                   {subscriptions: [...], watched: [...]}
     POST   /api/refresh                  внеочередной обход каналов
     GET    /api/meta                     профили качества для архива
-    GET    /api/archive?limit=100        задания архива, ПК и его диск, предупреждения
+    GET    /api/archive?limit=100&q=…    задания архива, ПК и его диск, предупреждения;
+                                         q — ссылка или слова: поиск по всему архиву
     POST   /api/archive/backup           поручить ПК перенос на внешний диск
     GET    /api/someday                  «Посмотреть когда-нибудь», сперва свежее
     POST   /api/someday                  {video_id, title, …} — отложить туда
     GET    /api/tags                     реестр тегов, сперва частые, и похожие пары
     POST   /api/tags                     {text: "#а #б"} или {tags: [...]} — завести
     POST   /api/tags/merge               {from, into} — слить или переименовать
-    DELETE /api/tags/{tag}?force=1       убрать из реестра; force — снять и у роликов
+    DELETE /api/tags/{tag}               убрать из подсказок; у роликов тег остаётся
 
 У роликов в ответах есть archive: последнее задание архива — pending (ждёт
 ПК), running (качается), done, failed, skipped; null — в архив не отправлен.
@@ -94,7 +95,7 @@ Lookup = Callable[[str], Awaitable["tuple[str, str] | None"]]
 Archive = Callable[[str, str, "str | None"], Awaitable[dict]]
 EditNote = Callable[[str, str], Awaitable[dict]]
 PcStatus = Callable[[], dict]
-Overview = Callable[[int], dict]
+Overview = Callable[[int, "str | None"], dict]
 Backup = Callable[[], dict]
 
 
@@ -357,7 +358,7 @@ class AppApi:
         if self.overview is None:
             return _error(503, "архив не подключён")
         limit = max(1, min(int(_number(request.query.get("limit", 100), "limit")), 500))
-        return web.json_response(self.overview(limit))
+        return web.json_response(self.overview(limit, request.query.get("q") or None))
 
     async def start_backup(self, _request: web.Request) -> web.Response:
         if self.backup is None:
@@ -427,12 +428,10 @@ class AppApi:
     async def delete_tag(self, request: web.Request) -> web.Response:
         db = self._registry()
         try:
-            videos = db.delete_tag(tagmod.normalize(request.match_info["tag"]),
-                                   force=_flag(request.query.get("force"), False))
+            videos = db.delete_tag(tagmod.normalize(request.match_info["tag"]))
         except LookupError as exc:
             raise NotFound(str(exc)) from None
-        except ValueError as exc:
-            return _error(409, str(exc))
+        # videos > 0 — тег спрятан, у этих роликов он остался.
         return web.json_response({"ok": True, "videos": videos})
 
     # --- подписки -----------------------------------------------------

@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS notes (
 CREATE TABLE IF NOT EXISTS tags (
     tag          TEXT PRIMARY KEY,
     first_seen   REAL,
-    uses         INTEGER DEFAULT 0
+    uses         INTEGER DEFAULT 0,
+    hidden       INTEGER NOT NULL DEFAULT 0  -- убран из подсказок, у роликов остался
 );
 
 CREATE TABLE IF NOT EXISTS video_tags (
@@ -142,6 +143,9 @@ class Database:
 
     def _migrate(self) -> None:
         """Столбцы, которых не было в базах, заведённых старыми версиями."""
+        tag_columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(tags)")}
+        if "hidden" not in tag_columns:
+            self.conn.execute("ALTER TABLE tags ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
         columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(notes)")}
         if "sent_at" not in columns:
             self.conn.execute("ALTER TABLE notes ADD COLUMN sent_at REAL")
@@ -343,9 +347,10 @@ class Database:
         new = set(tag_list)
 
         for tag in new - old:
+            # Тег, убранный из подсказок, снова поставили ролику — значит, нужен.
             self.conn.execute(
                 "INSERT INTO tags(tag, first_seen, uses) VALUES(?, ?, 0) "
-                "ON CONFLICT(tag) DO NOTHING",
+                "ON CONFLICT(tag) DO UPDATE SET hidden = 0",
                 (tag, now),
             )
             self.conn.execute(
@@ -448,9 +453,11 @@ class Database:
         ).fetchall()
 
     def tag_registry(self) -> list[sqlite3.Row]:
-        """Все теги, и с роликами, и заведённые заранее: сперва частые."""
+        """Теги для подсказок, и с роликами, и заведённые заранее: сперва
+        частые. Убранные из подсказок не показываются."""
         return self.conn.execute(
-            "SELECT tag, uses, first_seen FROM tags ORDER BY uses DESC, tag"
+            "SELECT tag, uses, first_seen FROM tags WHERE hidden = 0 "
+            "ORDER BY uses DESC, tag"
         ).fetchall()
 
     def add_tags(self, tag_list: list[str]) -> int:
@@ -460,7 +467,7 @@ class Database:
         before = self.conn.total_changes
         self.conn.executemany(
             "INSERT INTO tags(tag, first_seen, uses) VALUES(?, ?, 0) "
-            "ON CONFLICT(tag) DO NOTHING",
+            "ON CONFLICT(tag) DO UPDATE SET hidden = 0 WHERE hidden = 1",
             [(t, now) for t in tag_list if t],
         )
         self.conn.commit()
@@ -477,7 +484,8 @@ class Database:
             raise LookupError(f"нет тега #{old}")
         self.conn.execute(
             "INSERT INTO tags(tag, first_seen, uses) VALUES(?, ?, 0) "
-            "ON CONFLICT(tag) DO UPDATE SET first_seen = MIN(first_seen, excluded.first_seen)",
+            "ON CONFLICT(tag) DO UPDATE SET first_seen = MIN(first_seen, excluded.first_seen), "
+            "hidden = 0",
             (new, row["first_seen"] or time.time()),
         )
         videos = [r["video_id"] for r in self.conn.execute(
@@ -509,26 +517,23 @@ class Database:
         self.conn.commit()
         return len(videos)
 
-    def delete_tag(self, tag: str, *, force: bool = False) -> int:
-        """Убирает тег из реестра. Если он стоит у роликов — только с force:
-        тогда тег снимается и с роликов, и из текста их заметок. Возвращает,
-        у скольких роликов тег снят."""
+    def delete_tag(self, tag: str) -> int:
+        """Убирает тег из подсказок. Ролики, у которых он уже стоит, не
+        трогаем (решено 2026-12-21): архив остаётся таким, каким его
+        записали, — тег просто прячется. Ни у одного ролика — удаляется
+        совсем. Возвращает, у скольких роликов тег остался."""
         row = self.conn.execute("SELECT uses FROM tags WHERE tag = ?", (tag,)).fetchone()
         if row is None:
             raise LookupError(f"нет тега #{tag}")
-        videos = [r["video_id"] for r in self.conn.execute(
-            "SELECT video_id FROM video_tags WHERE tag = ?", (tag,))]
-        if videos and not force:
-            raise ValueError(f"#{tag} стоит у {len(videos)} роликов — его можно "
-                             f"слить с другим или снять у всех")
-        now = time.time()
-        for video_id in videos:
-            self._retag_note(video_id, tag, None, now)
-        self.conn.execute("DELETE FROM video_tags WHERE tag = ?", (tag,))
-        self.conn.execute("DELETE FROM tags WHERE tag = ?", (tag,))
-        self.conn.execute("DELETE FROM tag_aliases WHERE canonical = ?", (tag,))
+        used = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM video_tags WHERE tag = ?", (tag,)).fetchone()["n"]
+        if used:
+            self.conn.execute("UPDATE tags SET hidden = 1 WHERE tag = ?", (tag,))
+        else:
+            self.conn.execute("DELETE FROM tags WHERE tag = ?", (tag,))
+            self.conn.execute("DELETE FROM tag_aliases WHERE canonical = ?", (tag,))
         self.conn.commit()
-        return len(videos)
+        return used
 
     def resolve_alias(self, tag: str) -> str:
         row = self.conn.execute(
@@ -712,6 +717,26 @@ class Database:
             "ORDER BY q.id DESC LIMIT ?",
             (limit,),
         ).fetchall()
+
+    def untitled_tasks(self) -> list[str]:
+        """Ролики из очереди архива, названия которых сервер не знает: ПК о
+        них не отчитывался (старые, из Telegram)."""
+        return [r["video_id"] for r in self.conn.execute(
+            "SELECT DISTINCT q.video_id FROM queue q WHERE q.video_id IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM videos v WHERE v.video_id = q.video_id "
+            "AND COALESCE(v.title, '') != '')"
+        )]
+
+    def remember_title(self, video_id: str, url: str, title: str, channel: str) -> None:
+        """Название и канал ролика, узнанные со стороны (oEmbed)."""
+        self.conn.execute(
+            "INSERT INTO videos(video_id, url, title, channel, added_at) "
+            "VALUES(?, ?, ?, ?, ?) ON CONFLICT(video_id) DO UPDATE SET "
+            "title = COALESCE(NULLIF(videos.title, ''), excluded.title), "
+            "channel = COALESCE(NULLIF(videos.channel, ''), excluded.channel)",
+            (video_id, url, title, channel, time.time()),
+        )
+        self.conn.commit()
 
     def command_pending(self, command: str) -> bool:
         """Поручение уже ждёт ПК — второе такое же не нужно."""

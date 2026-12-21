@@ -349,29 +349,54 @@ class Hub:
         notices.sort(key=lambda n: n["at"], reverse=True)
         return notices
 
-    def archive_overview(self, limit: int = 100) -> dict:
+    def _task(self, row) -> dict:
+        video_id = row["video_id"]
+        item = self.feed.get(video_id) if video_id else None
+        return {
+            "id": row["id"],
+            "video_id": video_id,
+            "url": row["url"],
+            "title": (item or {}).get("title") or row["title"] or "",
+            "channel_title": (item or {}).get("channel_title") or row["channel"] or "",
+            "duration": (item or {}).get("duration"),
+            "profile": row["profile"],
+            "status": row["status"],
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "finished_at": row["finished_at"],
+            "bytes": row["bytes"],
+            "comment": row["comment"] or "",
+            "tags": self.db.video_tags(video_id) if video_id else [],
+        }
+
+    @staticmethod
+    def _search(tasks: list[dict], query: str) -> list[dict]:
+        """Ссылка — есть ли этот ролик в архиве. Иначе слова: все должны
+        найтись в названии, канале, заметке или тегах («#ложь» — тоже); а
+        похожее на id ролика ищется ещё и как id — «electronics» тоже 11
+        букв, как id."""
+        video_id = links.find_video_id(query)
+        by_id = [t for t in tasks if video_id and t["video_id"] == video_id]
+        if "://" in query or "youtu" in query.casefold():
+            return by_id
+        words = query.casefold().split()
+
+        def text(t: dict) -> str:
+            tags = " ".join(f"#{tag}" for tag in t["tags"])
+            return f"{t['title']} {t['channel_title']} {t['comment']} {tags}".casefold()
+
+        by_text = [t for t in tasks if all(w in text(t) for w in words)]
+        return by_id + [t for t in by_text if t not in by_id]
+
+    def archive_overview(self, limit: int = 100, query: str | None = None) -> dict:
         """Для экрана «Архив» в приложении: задания, ПК и его диск, и что
-        стоит знать (бывшие сообщения бота)."""
-        tasks = []
-        for row in self.db.recent_tasks(limit):
-            video_id = row["video_id"]
-            item = self.feed.get(video_id) if video_id else None
-            tasks.append({
-                "id": row["id"],
-                "video_id": video_id,
-                "url": row["url"],
-                "title": (item or {}).get("title") or row["title"] or "",
-                "channel_title": (item or {}).get("channel_title") or row["channel"] or "",
-                "duration": (item or {}).get("duration"),
-                "profile": row["profile"],
-                "status": row["status"],
-                "error": row["error"],
-                "created_at": row["created_at"],
-                "finished_at": row["finished_at"],
-                "bytes": row["bytes"],
-                "comment": row["comment"] or "",
-                "tags": self.db.video_tags(video_id) if video_id else [],
-            })
+        стоит знать (бывшие сообщения бота). query — поиск по всему архиву,
+        а не только по последним limit заданиям."""
+        query = (query or "").strip()
+        rows = self.db.recent_tasks(1_000_000 if query else limit)
+        tasks = [self._task(row) for row in rows]
+        if query:
+            tasks = self._search(tasks, query)[:limit]
         pc = self.pc_status()
         status = self.db.agent_status()
         if status:
@@ -385,6 +410,7 @@ class Hub:
             )
         pc["backup_pending"] = self.db.command_pending("backup")
         return {
+            "query": query or None,
             "tasks": tasks,
             "pending": self.db.pending_count(),
             "pc": pc,
@@ -402,6 +428,18 @@ class Hub:
             "online": self.pc_status()["online"],
             "archive_connected": bool(status and status["archive_connected"]),
         }
+
+    async def backfill_titles(self) -> None:
+        """Названия старых роликов архива (из Telegram): ПК о них сервер не
+        спрашивал, в ленте их нет. oEmbed отвечает и серверу в дата-центре."""
+        for video_id in self.db.untitled_tasks():
+            item = self.feed.get(video_id)
+            if item and item.get("title"):
+                continue
+            found = await rss.lookup_video(video_id)
+            if found and found[0]:
+                self.db.remember_title(video_id, links.canonical(video_id), found[0], found[1])
+            await asyncio.sleep(1)
 
     async def handle_health(self, _request: web.Request) -> web.Response:
         return web.json_response({
@@ -457,10 +495,11 @@ class Hub:
             asyncio.create_task(self.refresher.loop()),
             asyncio.create_task(self.durations.loop()),
         ]
+        titles = asyncio.create_task(self.backfill_titles())
         try:
             await asyncio.gather(*background)
         finally:
-            for task in background:
+            for task in (*background, titles):
                 task.cancel()
             await runner.cleanup()
 
