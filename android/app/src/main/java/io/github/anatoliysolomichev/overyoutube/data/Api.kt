@@ -42,7 +42,17 @@ data class FeedItem(
     /** Копия на домашнем ПК: cached — лежит, delete — стирается; null — нет. */
     val cache: String? = null,
     @SerialName("cache_bytes") val cacheBytes: Long? = null,
-)
+    /** Задание архива: pending — ждёт ПК, running — качается, done — скачан,
+     *  failed — не вышло, skipped; null — в архив не отправлен. */
+    val archive: String? = null,
+    @SerialName("archive_profile") val archiveProfile: String? = null,
+    @SerialName("archive_error") val archiveError: String? = null,
+) {
+    /** В архиве или едет туда — у такого ролика правят заметку, а не
+     *  отправляют его в архив заново. */
+    val inArchive: Boolean
+        get() = state == "archived" || archive == "pending" || archive == "running" || archive == "done"
+}
 
 /** Домашний ПК: на связи ли и как до него достучаться дома по Wi-Fi. */
 @Serializable
@@ -54,6 +64,16 @@ data class PcInfo(
     val lan: List<String> = emptyList(),
     /** Ключ, по которому ПК отдаёт ролики телефону. */
     @SerialName("lan_token") val lanToken: String? = null,
+    // Архив на ПК — это приходит только с /api/archive.
+    @SerialName("buffer_used") val bufferUsed: Long = 0,
+    @SerialName("buffer_limit") val bufferLimit: Long = 0,
+    @SerialName("archive_connected") val archiveConnected: Boolean = false,
+    /** Скачано, но ещё не перенесено на внешний диск. */
+    val waiting: Int = 0,
+    val videos: Int = 0,
+    @SerialName("total_bytes") val totalBytes: Long = 0,
+    /** «Перенести на диск» уже поручено и ждёт ПК. */
+    @SerialName("backup_pending") val backupPending: Boolean = false,
 )
 
 /** Что лежит на ПК: сперва ждущее решения. */
@@ -80,6 +100,66 @@ data class ArchiveBody(
     val title: String? = null,
     @SerialName("channel_title") val channelTitle: String? = null,
     val duration: Int? = null,
+)
+
+/** Заметка ролика в том виде, в каком её правят: текст с #тегами. */
+@Serializable
+data class Note(
+    val comment: String = "",
+    val tags: List<String> = emptyList(),
+    @SerialName("updated_at") val updatedAt: Double? = null,
+)
+
+@Serializable
+data class NoteBody(val comment: String)
+
+/** Задание архива для экрана «Архив». */
+@Serializable
+data class ArchiveTask(
+    val id: Long = 0,
+    @SerialName("video_id") val videoId: String? = null,
+    val url: String = "",
+    val title: String = "",
+    @SerialName("channel_title") val channelTitle: String = "",
+    val duration: Int? = null,
+    val profile: String? = null,
+    /** pending | running | done | failed | skipped */
+    val status: String = "pending",
+    val error: String? = null,
+    @SerialName("created_at") val createdAt: Double? = null,
+    @SerialName("finished_at") val finishedAt: Double? = null,
+    val bytes: Long? = null,
+    val comment: String = "",
+    val tags: List<String> = emptyList(),
+)
+
+/** То, о чём раньше писал Telegram-бот: не скачалось, архиву на ПК пора на диск. */
+@Serializable
+data class Notice(
+    val id: String,
+    /** Когда случилось — новое приложение показывает один раз. */
+    val at: Double = 0.0,
+    /** failed | buffer | cache */
+    val kind: String = "",
+    val text: String = "",
+    @SerialName("video_id") val videoId: String? = null,
+)
+
+@Serializable
+data class ArchiveOverview(
+    val tasks: List<ArchiveTask> = emptyList(),
+    /** Сколько заданий ждёт ПК. */
+    val pending: Int = 0,
+    val pc: PcInfo = PcInfo(),
+    val notices: List<Notice> = emptyList(),
+    @SerialName("warn_at_percent") val warnAtPercent: Double = 70.0,
+)
+
+@Serializable
+data class BackupResponse(
+    val queued: Boolean = false,
+    val online: Boolean = false,
+    @SerialName("archive_connected") val archiveConnected: Boolean = false,
 )
 
 @Serializable
@@ -183,6 +263,18 @@ interface FeedApi {
     @POST("api/feed/{id}/archive")
     suspend fun archive(@Path("id") videoId: String, @Body body: ArchiveBody): FeedItem
 
+    @GET("api/feed/{id}/note")
+    suspend fun note(@Path("id") videoId: String): Note
+
+    @POST("api/feed/{id}/note")
+    suspend fun setNote(@Path("id") videoId: String, @Body body: NoteBody): Note
+
+    @GET("api/archive")
+    suspend fun archiveOverview(@Query("limit") limit: Int = 100): ArchiveOverview
+
+    @POST("api/archive/backup")
+    suspend fun backup(): BackupResponse
+
     @POST("api/feed/{id}/cache/delete")
     suspend fun deleteFromPc(@Path("id") videoId: String): FeedItem
 
@@ -207,8 +299,9 @@ interface FeedApi {
     @POST("api/tags/merge")
     suspend fun mergeTags(@Body body: MergeBody): MergeResponse
 
+    /** force = 1 — тег стоит у роликов: снять у всех. */
     @DELETE("api/tags/{tag}")
-    suspend fun deleteTag(@Path("tag") tag: String)
+    suspend fun deleteTag(@Path("tag") tag: String, @Query("force") force: Int? = null)
 
     @GET("api/meta")
     suspend fun meta(): Meta

@@ -1,6 +1,7 @@
 package io.github.anatoliysolomichev.overyoutube.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,7 +30,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -82,6 +82,7 @@ fun FeedScreen(
     onOpenHistory: () -> Unit = {},
     onOpenSomeday: () -> Unit = {},
     onOpenTags: () -> Unit = {},
+    onOpenArchive: () -> Unit = {},
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -122,20 +123,23 @@ fun FeedScreen(
                 when (event) {
                     is FeedViewModel.Event.Marked -> {
                         // 10 секунд: четырёх не хватает, если смахиваешь несколько подряд.
-                        val watched = event.state == "watched"
-                        val onPc = event.item.cache == "cached"
                         val result = snackbar.showSnackbar(
-                            // Просмотренное на ПК ждёт решения, удалённое стирается и с ПК.
-                            message = when {
-                                watched && onPc -> "Просмотрено · копия на ПК ждёт решения"
-                                watched -> "Просмотрено"
-                                onPc -> "Удалено · и копия с ПК"
-                                else -> "Удалено"
-                            },
+                            // Удалённое уходит в историю; копия на ПК стирается сразу.
+                            message = if (event.item.cache == "cached") "Удалено · и копия с ПК" else "Удалено",
                             actionLabel = "Отменить",
                             duration = SnackbarDuration.Long,
                         )
                         if (result == SnackbarResult.ActionPerformed) vm.undo(event.item)
+                    }
+                    is FeedViewModel.Event.Notify -> {
+                        val more = if (event.more > 0) " (и ещё ${event.more})" else ""
+                        val result = snackbar.showSnackbar(
+                            message = event.notice.text + more,
+                            actionLabel = "Архив",
+                            withDismissAction = true,
+                            duration = SnackbarDuration.Indefinite,
+                        )
+                        if (result == SnackbarResult.ActionPerformed) onOpenArchive()
                     }
                     is FeedViewModel.Event.Message -> snackbar.showSnackbar(event.text)
                     is FeedViewModel.Event.Restored -> Unit
@@ -205,6 +209,11 @@ fun FeedScreen(
                                 onClick = { overflow = false; vm.load(pulled = true) },
                             )
                             DropdownMenuItem(
+                                text = { Text("Архив") },
+                                leadingIcon = { Icon(Icons.Archive, contentDescription = null) },
+                                onClick = { overflow = false; onOpenArchive() },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Теги") },
                                 leadingIcon = { Icon(Icons.Tag, contentDescription = null) },
                                 onClick = { overflow = false; onOpenTags() },
@@ -215,7 +224,6 @@ fun FeedScreen(
             )
         },
         snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = { MiniPlayer(player, onOpenPlayer) },
     ) { padding ->
         PullToRefreshBox(
             isRefreshing = state.refreshing,
@@ -232,13 +240,14 @@ fun FeedScreen(
                     contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
                     items(bottomUp, key = { it.videoId }) { item ->
-                        SwipeToMark(
-                            onMark = { vm.mark(item, it) },
+                        SwipeToRemove(
+                            onRemove = { vm.mark(item) },
                             modifier = Modifier.animateItem(),
                         ) {
                             VideoRow(
                                 item = item,
                                 fresh = item.videoId in state.fresh,
+                                playing = item.videoId == player.current?.videoId,
                                 onClick = { play(item) },
                                 onLongClick = { menuFor = item },
                             )
@@ -269,22 +278,13 @@ fun FeedScreen(
             onArchive = { vm.prepareArchive(); archiveFor = item },
             onDeletePc = if (item.cache == "cached") ({ vm.deleteFromPc(item) }) else null,
             onSomeday = { somedayFor = item },
-            onMark = { vm.mark(item, it) },
+            onRemove = { vm.mark(item) },
             onMove = { vm.move(item, it) },
-            onMarkOlder = { confirmOlder = item },
+            onRemoveOlder = { confirmOlder = item },
         )
     }
 
-    archiveFor?.let { item ->
-        ArchiveDialog(
-            item = item,
-            profiles = state.meta.profiles,
-            defaultProfile = state.meta.defaultProfile,
-            knownTags = state.tags.orEmpty(),
-            onDismiss = { archiveFor = null },
-            onConfirm = { comment, profile -> vm.archive(item, comment, profile); archiveFor = null },
-        )
-    }
+    archiveFor?.let { item -> ArchiveDialogFor(vm, item) { archiveFor = null } }
 
     somedayFor?.let { item ->
         SomedayDialog(
@@ -299,10 +299,10 @@ fun FeedScreen(
         val below = bottomUp.indexOfFirst { it.videoId == item.videoId }.coerceAtLeast(0)
         AlertDialog(
             onDismissRequest = { confirmOlder = null },
-            title = { Text("Отметить просмотренным всё ниже?") },
-            text = { Text("Роликов ниже этого: $below. Разом отменить это не получится.") },
+            title = { Text("Удалить всё ниже?") },
+            text = { Text("Роликов ниже этого: $below. Они уйдут в историю; разом вернуть их не получится.") },
             confirmButton = {
-                TextButton(onClick = { vm.markOlder(item); confirmOlder = null }) { Text("Отметить") }
+                TextButton(onClick = { vm.markOlder(item); confirmOlder = null }) { Text("Удалить") }
             },
             dismissButton = {
                 TextButton(onClick = { confirmOlder = null }) { Text("Не надо") }
@@ -330,9 +330,14 @@ private fun EmptyFeed(error: String?) {
     }
 }
 
+/**
+ * Свайп в любую сторону — «Удалить»: ролик уходит из ленты в историю, оттуда
+ * его можно вернуть (и сразу — «Отменить»). «Просмотрено» отдельно не нужно
+ * (решено 21.12.2026): досмотренный до конца ролик отмечается сам.
+ */
 @Composable
-private fun SwipeToMark(
-    onMark: (String) -> Unit,
+private fun SwipeToRemove(
+    onRemove: () -> Unit,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
@@ -348,19 +353,13 @@ private fun SwipeToMark(
         backgroundContent = {
             when (state.dismissDirection) {
                 SwipeToDismissBoxValue.StartToEnd ->
-                    SwipeHint(Color(0xFF2E7D32), Icons.Check, "Просмотрено", Alignment.CenterStart)
+                    SwipeHint(Color(0xFF5F6368), Icons.Close, "Удалить", Alignment.CenterStart)
                 SwipeToDismissBoxValue.EndToStart ->
                     SwipeHint(Color(0xFF5F6368), Icons.Close, "Удалить", Alignment.CenterEnd)
                 SwipeToDismissBoxValue.Settled -> Unit
             }
         },
-        onDismiss = { value ->
-            when (value) {
-                SwipeToDismissBoxValue.StartToEnd -> onMark("watched")
-                SwipeToDismissBoxValue.EndToStart -> onMark("dismissed")
-                SwipeToDismissBoxValue.Settled -> Unit
-            }
-        },
+        onDismiss = { value -> if (value != SwipeToDismissBoxValue.Settled) onRemove() },
     ) {
         content()
     }
@@ -388,12 +387,17 @@ internal fun VideoRow(
     onLongClick: () -> Unit,
     /** Вместо даты — например, «просмотрено · 312 МБ» на экране «На ПК». */
     note: String? = null,
+    /** Этот ролик сейчас в плеере — строка выделена. */
+    playing: Boolean = false,
 ) {
-    // Непрозрачный фон: под строкой лежит подсказка свайпа.
-    Surface(color = MaterialTheme.colorScheme.surface) {
+    // Непрозрачный фон: под строкой лежит подсказка свайпа. Играющий ролик —
+    // с лёгкой подкраской: текст на ней читается как обычно.
+    val colors = MaterialTheme.colorScheme
+    Surface(color = colors.surface) {
         Row(
             Modifier
                 .fillMaxWidth()
+                .background(if (playing) colors.primary.copy(alpha = 0.12f) else Color.Transparent)
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
@@ -401,8 +405,12 @@ internal fun VideoRow(
                 Modifier
                     .width(160.dp)
                     .aspectRatio(16f / 9f)
+                    .then(
+                        if (playing) Modifier.border(3.dp, colors.primary, RoundedCornerShape(10.dp))
+                        else Modifier
+                    )
                     .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                    .background(colors.surfaceVariant),
             ) {
                 AsyncImage(
                     model = item.thumbnail.ifEmpty { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" },
@@ -410,20 +418,32 @@ internal fun VideoRow(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
-                if (item.isShort) Tag("Shorts", Modifier.align(Alignment.TopStart).padding(4.dp))
+                when {
+                    playing -> Tag("▶ играет", Modifier.align(Alignment.TopStart).padding(4.dp))
+                    item.isShort -> Tag("Shorts", Modifier.align(Alignment.TopStart).padding(4.dp))
+                }
                 when (item.cache) {
                     "cached" -> Tag("на ПК", Modifier.align(Alignment.TopEnd).padding(4.dp))
                     "delete" -> Tag("удаляется", Modifier.align(Alignment.TopEnd).padding(4.dp))
                 }
-                if (item.state == "started" && item.position > 0) {
-                    Tag("▶ ${clock(item.position)}", Modifier.align(Alignment.BottomEnd).padding(4.dp))
-                    val duration = item.duration
-                    if (duration != null && duration > 0) {
-                        LinearProgressIndicator(
-                            progress = { (item.position / duration).toFloat().coerceIn(0f, 1f) },
-                            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp),
-                        )
-                    }
+                // Сколько идёт ролик и где остановился — как у YouTube: время в углу,
+                // красная полоска просмотренного внизу.
+                val duration = item.duration?.takeIf { it > 0 }
+                val watched = item.position > 5
+                val time = when {
+                    duration != null && watched -> clockPair(item.position, duration.toDouble())
+                    duration != null -> clock(duration.toDouble())
+                    watched -> "▶ ${clock(item.position)}"
+                    else -> null
+                }
+                time?.let { Tag(it, Modifier.align(Alignment.BottomEnd).padding(start = 4.dp, end = 4.dp, bottom = 6.dp)) }
+                if (watched && duration != null) {
+                    Box(
+                        Modifier.align(Alignment.BottomStart)
+                            .fillMaxWidth((item.position / duration).toFloat().coerceIn(0f, 1f))
+                            .height(3.dp)
+                            .background(YOUTUBE_RED),
+                    )
                 }
             }
             Spacer(Modifier.width(12.dp))
@@ -444,14 +464,24 @@ internal fun VideoRow(
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (fresh) {
-                        Box(Modifier.size(7.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary))
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(colors.primary))
                         Spacer(Modifier.width(5.dp))
                     }
                     Text(
                         note ?: relativeTime(item.publishedAt),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.onSurfaceVariant,
                     )
+                }
+                // В архив отправлен — видно сразу; note истории говорит это сама.
+                if (note == null) {
+                    archiveLabel(item)?.let { label ->
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (item.archive == "failed") colors.error else colors.primary,
+                        )
+                    }
                 }
             }
         }
@@ -506,10 +536,11 @@ internal fun ItemMenu(
     onSomeday: (() -> Unit)? = null,
     /** Похожие: поставить в ленту наверх. */
     onAddToFeed: (() -> Unit)? = null,
+    /** «Удалить» — в историю (из ленты, из «Когда-нибудь»). */
+    onRemove: (() -> Unit)? = null,
     // Пункты ленты; на экране «На ПК» их нет.
-    onMark: ((String) -> Unit)? = null,
     onMove: ((Int?) -> Unit)? = null,
-    onMarkOlder: (() -> Unit)? = null,
+    onRemoveOlder: (() -> Unit)? = null,
 ) {
     // Любой пункт закрывает меню.
     fun then(action: () -> Unit): () -> Unit = { onDismiss(); action() }
@@ -546,16 +577,13 @@ internal fun ItemMenu(
                     }
                 }
             }
-            if (onArchive != null) MenuEntry(Icons.Archive, "В архив…", then(onArchive))
+            if (onArchive != null) {
+                MenuEntry(Icons.Archive, if (item.inArchive) "Заметка…" else "В архив…", then(onArchive))
+            }
             if (onDeletePc != null) MenuEntry(Icons.Trash, "Удалить с ПК", then(onDeletePc))
             if (onRestore != null) MenuEntry(Icons.ArrowUp, "Вернуть в ленту", then(onRestore))
-            if (onMark != null) {
-                MenuEntry(Icons.Check, "Просмотрено", then { onMark("watched") })
-                MenuEntry(Icons.Close, "Удалить", then { onMark("dismissed") })
-            }
-            if (onMarkOlder != null) {
-                MenuEntry(Icons.Check, "Отметить просмотренным всё ниже", then(onMarkOlder))
-            }
+            if (onRemove != null) MenuEntry(Icons.Close, "Удалить", then(onRemove))
+            if (onRemoveOlder != null) MenuEntry(Icons.Close, "Удалить всё ниже", then(onRemoveOlder))
             MenuEntry(Icons.Share, "Поделиться", then(onShare))
         }
     }

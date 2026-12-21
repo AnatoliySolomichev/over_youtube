@@ -16,7 +16,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -72,19 +71,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import kotlinx.coroutines.delay
 
 private val SPEEDS = listOf(1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 3.5f, 4f)
+
+/** Красная полоска просмотра — как у YouTube. */
+internal val YOUTUBE_RED = Color(0xFFFF0033)
 
 @Composable
 fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) -> Unit) {
@@ -122,25 +118,6 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
         ) askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
-    // Экран с видео виден — видеодорожка нужна; ушли с него или погасили
-    // экран — играет только звук, видео не качается и не декодируется.
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_START -> PlayerController.setVideoVisible(true)
-                Lifecycle.Event.ON_STOP -> PlayerController.setVideoVisible(false)
-                else -> Unit
-            }
-        }
-        lifecycle.addObserver(observer)
-        PlayerController.setVideoVisible(true)
-        onDispose {
-            lifecycle.removeObserver(observer)
-            PlayerController.setVideoVisible(false)
-        }
-    }
-
     // Пропущенная реклама: плашка на несколько секунд, с «Вернуть».
     state.skipped?.let { skipped ->
         LaunchedEffect(skipped) {
@@ -151,7 +128,8 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
 
     if (fullscreen) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            VideoView(Modifier.fillMaxSize(), fullscreen = true) { fullscreen = it }
+            VideoSurface(Modifier.fillMaxSize(), controls = true, keepScreenOn = true,
+                fullscreen = true, onFullscreen = { fullscreen = it })
             SkipNotice(state.skipped, Modifier.align(Alignment.TopEnd).padding(16.dp))
         }
         return
@@ -170,13 +148,17 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             // Вертикальный ролик — в квадрате, а не крошкой посреди полосы 16:9.
             val boxAspect = (state.videoAspect ?: (16f / 9f)).coerceIn(1f, 16f / 9f)
-            VideoView(
+            VideoSurface(
                 Modifier.fillMaxWidth().aspectRatio(boxAspect).background(Color.Black),
+                controls = true,
+                keepScreenOn = true,
                 fullscreen = false,
-            ) { fullscreen = it }
+                onFullscreen = { fullscreen = it },
+            )
             if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
 
             val item = state.current
+            if (item != null) PositionLine(state)
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                 Text(
                     item?.title ?: "Ничего не играет",
@@ -224,12 +206,15 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SleepButton(state)
-                OutlinedButton(onClick = { PlayerController.markAndNext("watched") }, enabled = item != null,
-                    contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Просмотрено →") }
-                OutlinedButton(onClick = { PlayerController.markAndNext("dismissed") }, enabled = item != null,
-                    contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Удалить →") }
+                // «Удалить» — то же, что «следующий» на наушниках: ролик уходит из
+                // ленты в историю, плеер идёт дальше.
+                OutlinedButton(onClick = { PlayerController.skip() }, enabled = item != null,
+                    contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Удалить") }
+                // В архив — и смотрим дальше; потом там же правится заметка.
                 OutlinedButton(onClick = { item?.let(onArchive) }, enabled = item != null,
-                    contentPadding = PaddingValues(horizontal = 12.dp)) { Text("В архив…") }
+                    contentPadding = PaddingValues(horizontal = 12.dp)) {
+                    Text(if (item?.inArchive == true) "Заметка…" else "В архив…")
+                }
                 OutlinedButton(
                     onClick = {
                         item ?: return@OutlinedButton
@@ -297,6 +282,48 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
     }
 }
 
+/**
+ * Где ролик и сколько он длится — «12:34 / 1:02:05», полоской и словами;
+ * сколько осталось — с поправкой на скорость. Видно всегда, а не только пока
+ * показаны кнопки плеера.
+ */
+@Composable
+private fun PositionLine(state: PlayerController.State) {
+    var progress by remember { mutableStateOf(PlayerController.progressMs()) }
+    LaunchedEffect(state.current?.videoId) {
+        while (true) {
+            progress = PlayerController.progressMs()
+            delay(500)
+        }
+    }
+    val (positionMs, durationMs) = progress
+    val duration = if (durationMs > 0) durationMs / 1000.0 else state.current?.duration?.toDouble() ?: 0.0
+    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp)) {
+        if (duration > 0) {
+            LinearProgressIndicator(
+                progress = { (positionMs / 1000.0 / duration).toFloat().coerceIn(0f, 1f) },
+                color = YOUTUBE_RED,
+                modifier = Modifier.fillMaxWidth().height(3.dp),
+            )
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (duration > 0) clockPair(positionMs / 1000.0, duration) else clock(positionMs / 1000.0),
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f),
+            )
+            if (duration > 0) {
+                val left = (duration - positionMs / 1000.0).coerceAtLeast(0.0) / state.speed
+                Text(
+                    "осталось ${clock(left)}" + if (state.speed != 1f) " при ${speedLabel(state.speed)}" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
 /** «Пропущена реклама 0:45–1:30 · Вернуть». */
 @Composable
 private fun SkipNotice(skipped: PlayerController.Skipped?, modifier: Modifier = Modifier) {
@@ -315,31 +342,6 @@ private fun SkipNotice(skipped: PlayerController.Skipped?, modifier: Modifier = 
             TextButton(onClick = { PlayerController.undoSkip() }) { Text("Вернуть") }
         }
     }
-}
-
-@OptIn(UnstableApi::class)
-@Composable
-private fun VideoView(modifier: Modifier, fullscreen: Boolean, onFullscreen: (Boolean) -> Unit) {
-    AndroidView(
-        factory = { ctx ->
-            PlayerView(ctx).apply {
-                player = PlayerController.player
-                setShowNextButton(true)
-                setShowPreviousButton(false)
-                setShowSubtitleButton(false)
-                // Обработчик включает в плеере кнопку «во весь экран».
-                setFullscreenButtonClickListener { onFullscreen(it) }
-                controllerShowTimeoutMs = 2500
-                keepScreenOn = true
-            }
-        },
-        update = {
-            it.player = PlayerController.player
-            it.setFullscreenButtonState(fullscreen)
-        },
-        onRelease = { it.player = null },
-        modifier = modifier,
-    )
 }
 
 /**
@@ -475,41 +477,6 @@ private fun UpNextRow(item: FeedItem, onClick: () -> Unit) {
                 overflow = TextOverflow.Ellipsis)
             Text(item.channelTitle.orEmpty(), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-        }
-    }
-}
-
-/** Полоска над лентой: что играет, пауза, следующий. Нажатие — к плееру. */
-@Composable
-fun MiniPlayer(state: PlayerController.State, onOpen: () -> Unit) {
-    val item = state.current ?: return
-    Surface(tonalElevation = 3.dp, shadowElevation = 6.dp, onClick = onOpen) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AsyncImage(
-                model = item.thumbnail.ifEmpty { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" },
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.width(72.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(6.dp)),
-            )
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(item.title.orEmpty(), style = MaterialTheme.typography.bodyMedium, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis)
-                Text(item.channelTitle.orEmpty(), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-            }
-            IconButton(onClick = {
-                PlayerController.player?.let { if (it.isPlaying) it.pause() else it.play() }
-            }) {
-                Icon(if (state.isPlaying) Icons.Pause else Icons.Play,
-                    contentDescription = if (state.isPlaying) "Пауза" else "Играть")
-            }
-            IconButton(onClick = { PlayerController.next() }, enabled = state.upNext.isNotEmpty()) {
-                Icon(Icons.Next, contentDescription = "Следующий")
-            }
         }
     }
 }

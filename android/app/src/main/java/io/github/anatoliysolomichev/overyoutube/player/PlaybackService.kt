@@ -11,7 +11,8 @@ import io.github.anatoliysolomichev.overyoutube.MainActivity
 /**
  * Игра в фоне: MediaSession вокруг общего плеера. Пока ролик играет, Media3
  * держит сервис на переднем плане и рисует уведомление с кнопками — экран
- * можно погасить, управлять из шторки и с экрана блокировки.
+ * можно погасить, управлять из шторки, с экрана блокировки и с наушников.
+ * «Следующий» там — «пропустить»: ролик уходит из ленты (SessionPlayer).
  */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
@@ -19,7 +20,8 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
-        val player = PlayerController.ensurePlayer(this)
+        PlayerController.ensurePlayer(this)
+        val player = checkNotNull(PlayerController.sessionPlayer)
         // Нажатие на уведомление открывает экран плеера.
         val open = PendingIntent.getActivity(
             this, 0,

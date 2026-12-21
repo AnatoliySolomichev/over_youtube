@@ -1,11 +1,13 @@
 package io.github.anatoliysolomichev.overyoutube.ui
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.anatoliysolomichev.overyoutube.data.AddBody
 import io.github.anatoliysolomichev.overyoutube.data.Api
 import io.github.anatoliysolomichev.overyoutube.data.ArchiveBody
+import io.github.anatoliysolomichev.overyoutube.data.ArchiveOverview
 import io.github.anatoliysolomichev.overyoutube.data.CacheResponse
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.data.MergeBody
@@ -14,6 +16,8 @@ import io.github.anatoliysolomichev.overyoutube.data.TagInfo
 import io.github.anatoliysolomichev.overyoutube.data.TagPair
 import io.github.anatoliysolomichev.overyoutube.data.MarkOlderBody
 import io.github.anatoliysolomichev.overyoutube.data.MoveBody
+import io.github.anatoliysolomichev.overyoutube.data.NoteBody
+import io.github.anatoliysolomichev.overyoutube.data.Notice
 import io.github.anatoliysolomichev.overyoutube.data.StateBody
 import io.github.anatoliysolomichev.overyoutube.player.PcLink
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
@@ -51,6 +55,8 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         val similarTags: List<TagPair> = emptyList(),
         /** Профили качества для «В архив». */
         val meta: Meta = Meta(listOf("360p", "480p", "720p", "audio", "text")),
+        /** Экран «Архив»: задания, ПК и его диск; null — ещё не загружено. */
+        val archive: ArchiveOverview? = null,
     )
 
     sealed interface Event {
@@ -59,6 +65,8 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         data class Message(val text: String) : Event
         /** Ролик вернулся в ленту — показать его, даже если он встал за краем экрана. */
         data class Restored(val videoId: String) : Event
+        /** С ПК новости: не скачалось, архиву пора на диск. more — сколько ещё. */
+        data class Notify(val notice: Notice, val more: Int) : Event
     }
 
     private val _state = MutableStateFlow(UiState())
@@ -87,6 +95,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { Api.feed.refresh() }
             }
             fetch()
+            checkNotices()
             if (pulled) {
                 // Обход идёт в фоне; самое свежее обычно приезжает за полминуты.
                 delay(20_000)
@@ -151,27 +160,111 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         if (_state.value.tags == null) loadTags()
     }
 
-    /** «В архив»: как ссылка с комментарием в Telegram. Из ленты ролик уходит. */
+    /** Из диалога «В архив» / «Заметка»: profile = null — правка заметки. */
+    fun submitNote(item: FeedItem, comment: String, profile: String?) {
+        if (profile == null) saveNote(item, comment) else archive(item, comment, profile)
+    }
+
+    /** «В архив»: заметка и задание ПК. Ролик остаётся, где был: в ленте его
+     *  досматривают, плеер играет дальше. */
     fun archive(item: FeedItem, comment: String, profile: String) {
         viewModelScope.launch {
             try {
                 // Название и прочее — на случай ролика не из ленты (из похожих).
                 val body = ArchiveBody(comment.trim(), profile, item.title, item.channelTitle, item.duration)
                 val archived = Api.feed.archive(item.videoId, body)
-                _state.update { s ->
-                    s.copy(
-                        items = s.items.filterNot { it.videoId == item.videoId },
-                        history = s.history?.map { if (it.videoId == item.videoId) archived else it },
-                    )
-                }
+                applyArchive(archived)
                 _events.emit(Event.Message("В архив: ${item.title.orEmpty().take(60)}"))
-                fetch()
                 // Новые теги из комментария — в подсказки.
                 if (comment.contains('#')) loadTags()
             } catch (e: Exception) {
                 _events.emit(Event.Message(Api.describe(e)))
             }
         }
+    }
+
+    /** Ролик ушёл в архив — отметка в ленте, истории, «Когда-нибудь» и плеере. */
+    private fun applyArchive(archived: FeedItem) {
+        val id = archived.videoId
+        fun FeedItem.marked() = if (videoId != id) this else copy(
+            archive = archived.archive,
+            archiveProfile = archived.archiveProfile,
+            archiveError = archived.archiveError,
+        )
+        _state.update { s ->
+            s.copy(
+                items = s.items.map { it.marked() },
+                history = s.history?.map { it.marked() },
+                someday = s.someday?.map { it.marked() },
+            )
+        }
+        PlayerController.updateItem(id) { it.marked() }
+    }
+
+    /** Заметка ролика в том виде, в каком её правят. Без связи — исключение. */
+    suspend fun loadNote(videoId: String): String = Api.feed.note(videoId).comment
+
+    /** Правка заметки: сколько угодно раз, правка догонит ролик и на ПК. */
+    fun saveNote(item: FeedItem, comment: String) {
+        viewModelScope.launch {
+            try {
+                Api.feed.setNote(item.videoId, NoteBody(comment.trim()))
+                _events.emit(Event.Message("Заметка сохранена: ${item.title.orEmpty().take(50)}"))
+                if (comment.contains('#')) loadTags()
+                if (_state.value.archive != null) loadArchive()
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    // --- архив и ПК ------------------------------------------------------------
+
+    fun loadArchive() {
+        viewModelScope.launch {
+            try {
+                val overview = Api.feed.archiveOverview()
+                _state.update { it.copy(archive = overview) }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    /** «Перенести на диск»: ПК сделает это при ближайшей связи. */
+    fun backup() {
+        viewModelScope.launch {
+            try {
+                val answer = Api.feed.backup()
+                _events.emit(Event.Message(when {
+                    !answer.archiveConnected -> "Поручено ПК. Но внешний диск при последней связи " +
+                        "не был подключён — подключи его, иначе перенос не пройдёт"
+                    answer.online -> "Перенос начнётся в ближайшую минуту"
+                    else -> "ПК не в сети — перенесёт, когда включится"
+                }))
+                loadArchive()
+            } catch (e: Exception) {
+                _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    private val noticePrefs by lazy { context.getSharedPreferences("notices", Context.MODE_PRIVATE) }
+
+    /** Вести с ПК — то, о чём раньше писал Telegram-бот: новое показываем один раз. */
+    private suspend fun checkNotices() {
+        val notices = try {
+            Api.feed.archiveOverview(limit = 1).notices
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            return
+        }
+        val seen = noticePrefs.getString("seen_at", null)?.toDoubleOrNull() ?: 0.0
+        val fresh = notices.filter { it.at > seen }
+        if (fresh.isEmpty()) return
+        noticePrefs.edit().putString("seen_at", fresh.maxOf { it.at }.toString()).apply()
+        _events.emit(Event.Notify(fresh.first(), more = fresh.size - 1))
     }
 
     /**
@@ -332,10 +425,11 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteTag(tag: String) {
+    /** force — тег стоит у роликов: снять у всех, и из текста их заметок. */
+    fun deleteTag(tag: String, force: Boolean = false) {
         viewModelScope.launch {
             try {
-                Api.feed.deleteTag(tag)
+                Api.feed.deleteTag(tag, force = if (force) 1 else null)
                 _state.update { s -> s.copy(tags = s.tags?.filterNot { it.tag == tag }) }
                 _events.emit(Event.Message("Тег #$tag убран"))
                 loadTags()
@@ -366,8 +460,9 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearFresh() = _state.update { it.copy(fresh = emptySet()) }
 
-    /** Просмотрено или не интересно. Из ленты убираем сразу, не дожидаясь сервера. */
-    fun mark(item: FeedItem, state: String) {
+    /** «Удалить» (dismissed) — свайп в любую сторону. Из ленты убираем сразу, не
+     *  дожидаясь сервера; ролик уходит в историю, оттуда его можно вернуть. */
+    fun mark(item: FeedItem, state: String = "dismissed") {
         _state.update { s -> s.copy(items = s.items.filterNot { it.videoId == item.videoId }) }
         viewModelScope.launch {
             try {
@@ -407,13 +502,13 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** «Отметить всё старше этого» — всё, что в ленте ниже ролика. */
+    /** «Удалить всё ниже» — всё, что в ленте ниже ролика: после перерыва. */
     fun markOlder(item: FeedItem) {
         viewModelScope.launch {
             try {
-                val marked = Api.feed.markOlder(MarkOlderBody(item.videoId)).marked
+                val marked = Api.feed.markOlder(MarkOlderBody(item.videoId, state = "dismissed")).marked
                 fetch()
-                _events.emit(Event.Message("Отмечено просмотренными: $marked"))
+                _events.emit(Event.Message("Удалено в историю: $marked"))
             } catch (e: Exception) {
                 _events.emit(Event.Message(Api.describe(e)))
             }

@@ -33,9 +33,9 @@ import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import kotlinx.coroutines.launch
 
 /**
- * История: что недавно посмотрел или отметил, сперва последнее. Отсюда можно
+ * История: что недавно посмотрел или удалил, сперва последнее. Отсюда можно
  * решить уже после просмотра — в архив или вернуть в ленту, — в том числе про
- * Shorts и ролики, которых нет на ПК: из ленты они уходят сразу.
+ * Shorts и ролики, которых нет на ПК. У ушедшего в архив — правка заметки.
  */
 @Composable
 fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Unit) {
@@ -57,6 +57,7 @@ fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
     }
 
     val history = state.history
+    val player by PlayerController.state.collectAsStateWithLifecycle()
     Scaffold(
         topBar = {
             TopAppBar(
@@ -97,6 +98,7 @@ fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
                         VideoRow(
                             item = item,
                             fresh = false,
+                            playing = item.videoId == player.current?.videoId,
                             onClick = { menuFor = item },
                             onLongClick = { menuFor = item },
                             note = historyNote(item),
@@ -108,7 +110,6 @@ fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
     }
 
     menuFor?.let { item ->
-        val archived = item.state == "archived"
         ItemMenu(
             item = item,
             onDismiss = { menuFor = null },
@@ -118,34 +119,29 @@ fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
             },
             onOpen = { openInYouTube(context, item) },
             onShare = { shareVideo(context, item) },
-            onArchive = if (archived) null else ({ vm.prepareArchive(); archiveFor = item }),
+            // У ушедшего в архив — «Заметка…»: дописать, поправить теги.
+            onArchive = { vm.prepareArchive(); archiveFor = item },
             onDeletePc = if (item.cache == "cached") ({ vm.deleteFromPc(item) }) else null,
-            // Отправленное в архив уже в очереди на ПК — назад в ленту его не вернуть.
-            onRestore = if (archived) null else ({ vm.restore(item) }),
+            // Архив это не отменяет: ролик просто снова в ленте.
+            onRestore = { vm.restore(item) },
         )
     }
 
-    archiveFor?.let { item ->
-        ArchiveDialog(
-            item = item,
-            profiles = state.meta.profiles,
-            defaultProfile = state.meta.defaultProfile,
-            knownTags = state.tags.orEmpty(),
-            onDismiss = { archiveFor = null },
-            onConfirm = { comment, profile -> vm.archive(item, comment, profile); archiveFor = null },
-        )
-    }
+    archiveFor?.let { item -> ArchiveDialogFor(vm, item) { archiveFor = null } }
 }
 
-/** «просмотрено · 5 мин назад · на ПК». */
+/** «просмотрено · 5 мин назад · в архиве · на ПК». */
 private fun historyNote(item: FeedItem): String {
     val state = when (item.state) {
         "watched" -> "просмотрено"
         "dismissed" -> "удалено"
-        "archived" -> "в архиве"
+        "archived" -> null
         else -> item.state
     }
-    val whenText = relativeTime(item.stateAt).takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
-    val onPc = if (item.cache == "cached") " · на ПК" else ""
-    return "$state$whenText$onPc"
+    return listOfNotNull(
+        state,
+        relativeTime(item.stateAt).takeIf { it.isNotEmpty() },
+        archiveLabel(item),
+        "на ПК".takeIf { item.cache == "cached" },
+    ).joinToString(" · ")
 }

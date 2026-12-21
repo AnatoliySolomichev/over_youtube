@@ -143,7 +143,7 @@ fun TagsScreen(vm: FeedViewModel, onBack: () -> Unit) {
             known = tags.orEmpty(),
             onDismiss = { actionFor = null },
             onMerge = { into -> vm.mergeTag(tag.tag, into); actionFor = null },
-            onDelete = { vm.deleteTag(tag.tag); actionFor = null },
+            onDelete = { vm.deleteTag(tag.tag, force = tag.uses > 0); actionFor = null },
         )
     }
 }
@@ -171,7 +171,9 @@ private fun SimilarRow(pair: TagPair, onMerge: (from: String, into: String) -> U
     }
 }
 
-/** Что сделать с тегом: переименовать, слить с другим, удалить неиспользуемый. */
+/** Что сделать с тегом: переименовать, слить с другим, удалить. Тег, который
+ *  стоит у роликов, удаляется после второго нажатия: он снимется у всех, и из
+ *  текста заметок тоже. */
 @Composable
 private fun TagDialog(
     tag: TagInfo,
@@ -181,6 +183,7 @@ private fun TagDialog(
     onDelete: () -> Unit,
 ) {
     var target by rememberSaveable { mutableStateOf("") }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
     val name = target.trim().removePrefix("#").lowercase().replace(Regex("""[\s\-]+"""), "_")
     val existing = known.any { it.tag == name }
     val matches = if (name.isEmpty()) emptyList() else
@@ -216,6 +219,15 @@ private fun TagDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (confirmDelete) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "#${tag.tag} снимется у роликов: ${tag.uses} — и из текста их заметок. " +
+                            "Нажми «Удалить» ещё раз.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
         },
         confirmButton = {
@@ -225,7 +237,9 @@ private fun TagDialog(
         },
         dismissButton = {
             Row {
-                if (tag.uses == 0) TextButton(onClick = onDelete) { Text("Удалить") }
+                TextButton(onClick = {
+                    if (tag.uses == 0 || confirmDelete) onDelete() else confirmDelete = true
+                }) { Text("Удалить") }
                 TextButton(onClick = onDismiss) { Text("Отмена") }
             }
         },

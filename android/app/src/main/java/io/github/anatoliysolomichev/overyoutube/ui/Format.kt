@@ -38,11 +38,18 @@ fun humanBytes(bytes: Long): String {
     }
 }
 
-/** 75 → «1:15», 3725 → «1:02:05». */
-fun clock(totalSeconds: Double): String {
+/** 75 → «1:15», 3725 → «1:02:05»; withHours — «0:01:15». */
+fun clock(totalSeconds: Double, withHours: Boolean = false): String {
     val s = totalSeconds.toLong().coerceAtLeast(0)
     val h = s / 3600
     val m = s % 3600 / 60
     val sec = s % 60
-    return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
+    return if (h > 0 || withHours) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
+}
+
+/** Где остановился и сколько всего: «12:34 / 25:00». У ролика от часа обе
+ *  половины с часами — «0:12:34 / 1:02:05», чтобы читались одинаково. */
+fun clockPair(positionSec: Double, durationSec: Double): String {
+    val hours = durationSec >= 3600 || positionSec >= 3600
+    return "${clock(positionSec, hours)} / ${clock(durationSec, hours)}"
 }

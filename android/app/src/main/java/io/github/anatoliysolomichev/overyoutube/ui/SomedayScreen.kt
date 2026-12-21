@@ -43,6 +43,7 @@ fun SomedayScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
     val state by vm.state.collectAsStateWithLifecycle()
     val progress by Someday.progress.collectAsStateWithLifecycle()
     val changed by Someday.changed.collectAsStateWithLifecycle()
+    val player by PlayerController.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     var menuFor by remember { mutableStateOf<FeedItem?>(null) }
@@ -112,6 +113,7 @@ fun SomedayScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
                         VideoRow(
                             item = item,
                             fresh = false,
+                            playing = item.videoId == player.current?.videoId,
                             onClick = { menuFor = item },
                             onLongClick = { menuFor = item },
                             note = somedayNote(local[item.videoId], progress[item.videoId]),
@@ -139,24 +141,13 @@ fun SomedayScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
             onShare = { shareVideo(context, item) },
             onArchive = { vm.prepareArchive(); archiveFor = item },
             onRestore = { vm.leaveSomeday(item, "new") },
-            onMark = { vm.leaveSomeday(item, it) },
+            onRemove = { vm.leaveSomeday(item, "dismissed") },
         )
     }
 
-    archiveFor?.let { item ->
-        ArchiveDialog(
-            item = item,
-            profiles = state.meta.profiles,
-            defaultProfile = state.meta.defaultProfile,
-            knownTags = state.tags.orEmpty(),
-            onDismiss = { archiveFor = null },
-            onConfirm = { comment, profile ->
-                vm.archive(item, comment, profile)
-                Someday.delete(context, item.videoId)
-                archiveFor = null
-            },
-        )
-    }
+    // В архив — и ролик остаётся здесь, со скачанным файлом: досмотреть можно и
+    // без интернета. Уберёшь сам, когда досмотришь.
+    archiveFor?.let { item -> ArchiveDialogFor(vm, item) { archiveFor = null } }
 }
 
 /** «на телефоне · 360p · 120 МБ», «качается 45%», «ждёт Wi-Fi», «не скачался: …». */

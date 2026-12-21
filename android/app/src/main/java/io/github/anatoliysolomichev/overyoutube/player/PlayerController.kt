@@ -10,6 +10,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -60,6 +61,13 @@ import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
  * тот же ролик следующим способом, с того же места.
  *
  * Рекламу, вшитую в видео, пропускает по разметке SponsorBlock.
+ *
+ * «Следующий» — с наушников, из шторки, с экрана — значит «пропустить»:
+ * ролик из ленты уходит в историю удалённым (skip, SessionPlayer).
+ *
+ * Видео качается и декодируется, только пока его где-то видно: экран плеера,
+ * плавающее окно над другими экранами, окно поверх других приложений. Иначе
+ * играет один звук.
  */
 @OptIn(UnstableApi::class)
 object PlayerController {
@@ -87,6 +95,8 @@ object PlayerController {
         val relatedLoading: Boolean = false,
         /** Только что пропущенная реклама — с кнопкой «Вернуть». */
         val skipped: Skipped? = null,
+        /** У ролика есть картинка: скачанное «только звук» — без неё. */
+        val hasVideo: Boolean = true,
     )
 
     enum class Source { YOUTUBE, PC, PHONE }
@@ -101,6 +111,10 @@ object PlayerController {
     val done: SharedFlow<String> = _done.asSharedFlow()
 
     var player: ExoPlayer? = null
+        private set
+
+    /** Для MediaSession и экранов: тот же плеер, но «следующий» — это skip(). */
+    var sessionPlayer: Player? = null
         private set
 
     private lateinit var app: Context
@@ -128,6 +142,10 @@ object PlayerController {
     private var prefetching: String? = null
     private var reportJob: Job? = null
     private var sleepJob: Job? = null
+    /** Сколько окон с видео сейчас на экране и видно ли приложение вообще. */
+    private var surfaces = 0
+    private var foreground = false
+    private var videoJob: Job? = null
 
     private val prefs by lazy { app.getSharedPreferences("player", Context.MODE_PRIVATE) }
 
@@ -152,7 +170,9 @@ object PlayerController {
         exo.setPlaybackSpeed(prefs.getFloat("speed", 1f))
         exo.addListener(listener)
         player = exo
+        sessionPlayer = SessionPlayer(exo) { skip() }
         _state.update { it.copy(speed = exo.playbackParameters.speed) }
+        updateVideo()
         return exo
     }
 
@@ -165,6 +185,8 @@ object PlayerController {
         reportPosition()
         queue = items
         index = startAt
+        // Снова в ленте (вернули из истории) — снова можно отметить.
+        marked.removeAll(items.mapTo(HashSet()) { it.videoId })
         inPlayer.clear()
         retried.clear()
         failedSources.clear()
@@ -198,6 +220,7 @@ object PlayerController {
             return
         }
         reportPosition()
+        marked -= item.videoId
         queue = queue.take(index + 1) + item + queue.drop(index + 1).filterNot { it.videoId == item.videoId }
         jumpTo(index + 1)
     }
@@ -235,11 +258,22 @@ object PlayerController {
     fun clearSkipped(skipped: Skipped) {
         _state.update { if (it.skipped == skipped) it.copy(skipped = null) else it }
     }
-    /** «Просмотрено» или «Удалить» — и к следующему. */
-    fun markAndNext(state: String) {
+    /**
+     * «Пропустить»: кнопка «следующий» на наушниках, в шторке, на видео и
+     * «Удалить» в плеере. Ролик из ленты не интересен — уходит в историю
+     * удалённым, плеер идёт к следующему. Ролик не из ленты (из истории,
+     * из «Когда-нибудь») просто пропускается: решение по нему уже принято.
+     */
+    fun skip() {
         val item = queue.getOrNull(index) ?: return
-        mark(item, state)
+        if (item.state == "new" || item.state == "started") mark(item, "dismissed")
         if (index + 1 < queue.size) next() else stop()
+    }
+
+    /** Ролик поменялся на сервере — например, ушёл в архив: в очереди тоже. */
+    fun updateItem(videoId: String, transform: (FeedItem) -> FeedItem) {
+        queue = queue.map { if (it.videoId == videoId) transform(it) else it }
+        publish()
     }
 
     fun stop() {
@@ -258,8 +292,10 @@ object PlayerController {
     fun release() {
         reportPosition()
         sleepJob?.cancel()
+        videoJob?.cancel()
         player?.run { removeListener(listener); release() }
         player = null
+        sessionPlayer = null
         queue = emptyList()
         inPlayer.clear()
         _state.update { State(speed = it.speed) }
@@ -291,15 +327,52 @@ object PlayerController {
         }
     }
 
-    /** Экран с видео не виден — видеодорожку не качаем и не декодируем. */
-    fun setVideoVisible(visible: Boolean) {
+    /** Окно с видео появилось (true) или закрылось (false): экран плеера,
+     *  плавающее окно, окно поверх других приложений. */
+    fun attachSurface(attached: Boolean) {
+        surfaces = (surfaces + if (attached) 1 else -1).coerceAtLeast(0)
+        updateVideo()
+    }
+
+    /** Приложение на экране (onStart) или ушло в фон, экран погас (onStop). */
+    fun setForeground(visible: Boolean) {
+        foreground = visible
+        updateVideo()
+    }
+
+    private fun updateVideo() {
+        videoJob?.cancel()
+        if (surfaces > 0 && foreground) {
+            setVideoEnabled(true)
+            return
+        }
+        // При переходе между экранами одно окно закрывается раньше, чем
+        // открывается другое: видео выключаем, только если окна нет и спустя
+        // секунду, — иначе картинка дёргалась бы на каждом переходе.
+        videoJob = scope.launch {
+            delay(1_500)
+            setVideoEnabled(false)
+        }
+    }
+
+    /** Видео не видно — видеодорожку не качаем и не декодируем. */
+    private fun setVideoEnabled(enabled: Boolean) {
         val exo = player ?: return
+        val disabled = C.TRACK_TYPE_VIDEO in exo.trackSelectionParameters.disabledTrackTypes
+        if (disabled == !enabled) return
         exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, !visible)
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, !enabled)
             .build()
     }
 
     fun currentPositionSec(): Int = ((player?.currentPosition ?: 0) / 1000).toInt()
+
+    /** Где играет и сколько длится, мс; длительность 0 — ещё не известна. */
+    fun progressMs(): Pair<Long, Long> {
+        val exo = player ?: return 0L to 0L
+        val duration = exo.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
+        return exo.currentPosition.coerceAtLeast(0) to duration
+    }
 
     // --- загрузка роликов ---------------------------------------------------
 
@@ -375,6 +448,12 @@ object PlayerController {
         loadJob?.cancel()
         prefetchJob?.cancel()
         prefetching = null
+        // Прежний ролик пропустили или выбрали другой — он замолкает сразу. Иначе,
+        // не загрузись новый (YouTube просит доказать, что не робот), продолжал бы
+        // играть пропущенный — уже удалённый из ленты.
+        player?.let { exo ->
+            if (exo.currentMediaItem?.mediaId != item.videoId) exo.stop()
+        }
         publish(loading = true)
         loadJob = scope.launch {
             val built = try {
@@ -631,6 +710,13 @@ object PlayerController {
             ) {
                 lastPosMs = newPosition.positionMs
             }
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            // Пустой список — ролик ещё грузится: прежнее значение честнее.
+            if (tracks.groups.isEmpty()) return
+            val hasVideo = tracks.containsType(C.TRACK_TYPE_VIDEO)
+            if (hasVideo != _state.value.hasVideo) _state.update { it.copy(hasVideo = hasVideo) }
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {

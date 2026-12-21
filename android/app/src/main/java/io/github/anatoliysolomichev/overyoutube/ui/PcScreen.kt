@@ -111,9 +111,11 @@ fun PcScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Unit) {
                     if (!online) item(key = "offline") { OfflineNote(pc.pc.seenAt) }
                     val open = { item: FeedItem -> menuFor = item }
                     val delete = { item: FeedItem -> vm.deleteFromPc(item) }
-                    section("Ждут решения", cached.filter { it.state == "watched" || it.state == "dismissed" }, open, delete)
-                    section("Ушли в архив — копия удалится сама", cached.filter { it.state == "archived" }, open, delete)
-                    section("Ещё не смотрел", cached.filter { it.state == "new" || it.state == "started" }, open, delete)
+                    val archived = cached.filter { it.inArchive }
+                    val rest = cached - archived.toSet()
+                    section("Ждут решения", rest.filter { it.state == "watched" || it.state == "dismissed" }, open, delete)
+                    section("Ушли в архив — копия удалится сама", archived, open, delete)
+                    section("Ещё не смотрел", rest.filter { it.state == "new" || it.state == "started" }, open, delete)
                     section("Удалятся, когда ПК включится", deleting, open, onDelete = null)
                 }
             }
@@ -131,21 +133,12 @@ fun PcScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Unit) {
             },
             onOpen = { openInYouTube(context, item) },
             onShare = { shareVideo(context, item) },
-            onArchive = if (item.state == "archived") null else ({ vm.prepareArchive(); archiveFor = item }),
+            onArchive = { vm.prepareArchive(); archiveFor = item },
             onDeletePc = if (item.cache == "cached") ({ vm.deleteFromPc(item) }) else null,
         )
     }
 
-    archiveFor?.let { item ->
-        ArchiveDialog(
-            item = item,
-            profiles = state.meta.profiles,
-            defaultProfile = state.meta.defaultProfile,
-            knownTags = state.tags.orEmpty(),
-            onDismiss = { archiveFor = null },
-            onConfirm = { comment, profile -> vm.archive(item, comment, profile); archiveFor = null },
-        )
-    }
+    archiveFor?.let { item -> ArchiveDialogFor(vm, item) { archiveFor = null } }
 }
 
 @Composable
@@ -219,10 +212,9 @@ private fun SwipeToDelete(onDelete: () -> Unit, content: @Composable () -> Unit)
 }
 
 private fun pcNote(item: FeedItem): String {
-    val state = when (item.state) {
+    val state = archiveLabel(item) ?: when (item.state) {
         "watched" -> "просмотрено"
         "dismissed" -> "удалено"
-        "archived" -> "в архиве"
         "started" -> "начат"
         else -> "не смотрел"
     }
