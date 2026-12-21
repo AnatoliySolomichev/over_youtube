@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">over_youtube</string>
     <string name="share_label">В ленту over_youtube</string>
+    <string name="find_label">Найти в архиве over_youtube</string>
 </resources>

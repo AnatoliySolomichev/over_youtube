@@ -7,18 +7,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Заглавная буква заметки, время «где / сколько», отметки архива. */
+/** Время «где / сколько», отметки архива. */
 class NoteAndTimeTest {
-    @Test
-    fun firstLetterBecomesCapital() {
-        assertEquals("Хорошая лекция #наука", capitalizeFirst("хорошая лекция #наука"))
-        assertEquals("\n  Хорошая", capitalizeFirst("\n  хорошая"))
-        assertEquals("#тег и текст", capitalizeFirst("#тег и текст"))   // тег — не буква
-        assertEquals("Уже", capitalizeFirst("Уже"))
-        assertEquals("", capitalizeFirst(""))
-        assertEquals("2026 год", capitalizeFirst("2026 год"))
-    }
-
     @Test
     fun positionAndDuration() {
         assertEquals("12:34 / 25:00", clockPair(754.0, 1500.0))

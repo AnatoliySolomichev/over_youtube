@@ -147,6 +147,8 @@ data class Notice(
 
 @Serializable
 data class ArchiveOverview(
+    /** Что искали; null — последние задания. */
+    val query: String? = null,
     val tasks: List<ArchiveTask> = emptyList(),
     /** Сколько заданий ждёт ПК. */
     val pending: Int = 0,
@@ -235,6 +237,10 @@ data class MergeBody(val from: String, val into: String)
 @Serializable
 data class MergeResponse(val videos: Int = 0)
 
+/** videos > 0 — тег спрятан из подсказок, у стольких роликов он остался. */
+@Serializable
+data class DeleteTagResponse(val ok: Boolean = false, val videos: Int = 0)
+
 @Serializable
 data class RefreshResponse(val started: Boolean = false)
 
@@ -269,8 +275,12 @@ interface FeedApi {
     @POST("api/feed/{id}/note")
     suspend fun setNote(@Path("id") videoId: String, @Body body: NoteBody): Note
 
+    /** query — ссылка на ролик или слова: поиск по всему архиву. */
     @GET("api/archive")
-    suspend fun archiveOverview(@Query("limit") limit: Int = 100): ArchiveOverview
+    suspend fun archiveOverview(
+        @Query("limit") limit: Int = 100,
+        @Query("q") query: String? = null,
+    ): ArchiveOverview
 
     @POST("api/archive/backup")
     suspend fun backup(): BackupResponse
@@ -299,9 +309,9 @@ interface FeedApi {
     @POST("api/tags/merge")
     suspend fun mergeTags(@Body body: MergeBody): MergeResponse
 
-    /** force = 1 — тег стоит у роликов: снять у всех. */
+    /** Убрать тег из подсказок; у роликов, где он стоит, он остаётся. */
     @DELETE("api/tags/{tag}")
-    suspend fun deleteTag(@Path("tag") tag: String, @Query("force") force: Int? = null)
+    suspend fun deleteTag(@Path("tag") tag: String): DeleteTagResponse
 
     @GET("api/meta")
     suspend fun meta(): Meta

@@ -83,6 +83,7 @@ fun FeedScreen(
     onOpenSomeday: () -> Unit = {},
     onOpenTags: () -> Unit = {},
     onOpenArchive: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -193,7 +194,7 @@ fun FeedScreen(
                         }
                     }
                     IconButton(onClick = onOpenSomeday) {
-                        Icon(Icons.Download, contentDescription = "Посмотреть когда-нибудь")
+                        Icon(Icons.Download, contentDescription = "Загрузки")
                     }
                     IconButton(onClick = onOpenHistory) {
                         Icon(Icons.History, contentDescription = "История")
@@ -217,6 +218,11 @@ fun FeedScreen(
                                 text = { Text("Теги") },
                                 leadingIcon = { Icon(Icons.Tag, contentDescription = null) },
                                 onClick = { overflow = false; onOpenTags() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Настройки") },
+                                leadingIcon = { Icon(Icons.Settings, contentDescription = null) },
+                                onClick = { overflow = false; onOpenSettings() },
                             )
                         }
                     }
@@ -532,11 +538,11 @@ internal fun ItemMenu(
     onPlay: (() -> Unit)? = null,
     /** История: снова непросмотренный, в ленту. */
     onRestore: (() -> Unit)? = null,
-    /** «Посмотреть когда-нибудь…» — скачать на телефон. */
+    /** «Скачать на телефон…» — в «Загрузки». */
     onSomeday: (() -> Unit)? = null,
     /** Похожие: поставить в ленту наверх. */
     onAddToFeed: (() -> Unit)? = null,
-    /** «Удалить» — в историю (из ленты, из «Когда-нибудь»). */
+    /** «Удалить» — в историю (из ленты, из «Загрузок»). */
     onRemove: (() -> Unit)? = null,
     // Пункты ленты; на экране «На ПК» их нет.
     onMove: ((Int?) -> Unit)? = null,
@@ -559,7 +565,7 @@ internal fun ItemMenu(
             )
             if (onPlay != null) MenuEntry(Icons.Play, "Смотреть", then(onPlay))
             if (onAddToFeed != null) MenuEntry(Icons.ArrowUp, "В ленту наверх", then(onAddToFeed))
-            if (onSomeday != null) MenuEntry(Icons.Download, "Посмотреть когда-нибудь…", then(onSomeday))
+            if (onSomeday != null) MenuEntry(Icons.Download, "Скачать на телефон…", then(onSomeday))
             MenuEntry(Icons.Play, "Открыть в YouTube", then(onOpen))
             if (onMove != null) {
                 MenuEntry(Icons.ArrowUp, "Отложить в самый верх", then { onMove(null) })

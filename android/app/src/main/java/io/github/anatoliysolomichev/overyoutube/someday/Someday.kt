@@ -32,7 +32,7 @@ import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.VideoStream
 
 /**
- * «Посмотреть когда-нибудь» на телефоне: ролики из этого списка скачиваются
+ * «Загрузки» (до 0.7 — «Посмотреть когда-нибудь») на телефоне: ролики из этого списка скачиваются
  * сюда по Wi-Fi, чтобы смотреть без интернета.
  *
  * Лежат обычными файлами в папке приложения
@@ -122,7 +122,7 @@ object Someday {
     fun segments(context: Context, videoId: String): List<SponsorBlock.Segment>? =
         meta(context, videoId)?.takeIf { it.complete }?.segments
 
-    /** Отправили в «Когда-нибудь»: запоминаем качество и ставим скачивание. */
+    /** Отправили в «Загрузки»: запоминаем качество и ставим скачивание. */
     fun add(context: Context, item: FeedItem, quality: String) {
         val old = meta(context, item.videoId)
         if (old == null || old.quality != quality) {

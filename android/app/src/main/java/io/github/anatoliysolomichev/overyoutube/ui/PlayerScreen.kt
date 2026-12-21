@@ -128,7 +128,7 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
 
     if (fullscreen) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            VideoSurface(Modifier.fillMaxSize(), controls = true, keepScreenOn = true,
+            VideoSurface(Modifier.fillMaxSize(), controls = true,
                 fullscreen = true, onFullscreen = { fullscreen = it })
             SkipNotice(state.skipped, Modifier.align(Alignment.TopEnd).padding(16.dp))
         }
@@ -151,7 +151,6 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
             VideoSurface(
                 Modifier.fillMaxWidth().aspectRatio(boxAspect).background(Color.Black),
                 controls = true,
-                keepScreenOn = true,
                 fullscreen = false,
                 onFullscreen = { fullscreen = it },
             )

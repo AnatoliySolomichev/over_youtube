@@ -23,20 +23,20 @@ import androidx.compose.ui.unit.dp
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.someday.Someday
 
-/** «Посмотреть когда-нибудь»: в каком качестве скачать на телефон. */
+/** «Скачать на телефон» — в «Загрузки»: в каком качестве. */
 @Composable
 fun SomedayDialog(item: FeedItem, onDismiss: () -> Unit, onConfirm: (quality: String) -> Unit) {
     var quality by rememberSaveable { mutableStateOf("360p") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Посмотреть когда-нибудь") },
+        title = { Text("Скачать на телефон") },
         text = {
             Column {
                 Text(item.title.orEmpty(), style = MaterialTheme.typography.bodyMedium, maxLines = 2,
                     overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    "Уйдёт из ленты в свой список и скачается на телефон по Wi-Fi — " +
+                    "Уйдёт из ленты в «Загрузки» и скачается на телефон по Wi-Fi — " +
                         "смотреть можно будет без интернета.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -62,7 +62,7 @@ fun SomedayDialog(item: FeedItem, onDismiss: () -> Unit, onConfirm: (quality: St
                 )
             }
         },
-        confirmButton = { TextButton(onClick = { onConfirm(quality) }) { Text("Отложить") } },
+        confirmButton = { TextButton(onClick = { onConfirm(quality) }) { Text("Скачать") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
     )
 }

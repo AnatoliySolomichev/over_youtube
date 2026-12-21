@@ -59,8 +59,6 @@ fun VideoSurface(
     modifier: Modifier,
     /** Кнопки плеера поверх видео: перемотка, пауза, следующий, во весь экран. */
     controls: Boolean,
-    /** Не гасить экран, пока окно видно. */
-    keepScreenOn: Boolean,
     fullscreen: Boolean = false,
     onFullscreen: ((Boolean) -> Unit)? = null,
 ) {
@@ -87,7 +85,6 @@ fun VideoSurface(
         },
         update = {
             it.player = PlayerController.sessionPlayer
-            it.keepScreenOn = keepScreenOn
             if (controls) it.setFullscreenButtonState(fullscreen)
         },
         onRelease = { it.player = null },
@@ -141,7 +138,7 @@ fun FloatingPlayer(state: PlayerController.State, onOpen: () -> Unit) {
                         .background(Color.Black),
                 ) {
                     if (state.hasVideo) {
-                        VideoSurface(Modifier.fillMaxSize(), controls = false, keepScreenOn = state.isPlaying)
+                        VideoSurface(Modifier.fillMaxSize(), controls = false)
                     } else {
                         AsyncImage(
                             model = item.thumbnail.ifEmpty { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" },
@@ -196,7 +193,7 @@ fun PipVideo(state: PlayerController.State) {
     val item = state.current
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (state.hasVideo || item == null) {
-            VideoSurface(Modifier.fillMaxSize(), controls = false, keepScreenOn = state.isPlaying)
+            VideoSurface(Modifier.fillMaxSize(), controls = false)
         } else {
             AsyncImage(
                 model = item.thumbnail.ifEmpty { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" },

@@ -6,7 +6,11 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -37,6 +41,7 @@ import io.github.anatoliysolomichev.overyoutube.ui.OverYouTubeTheme
 import io.github.anatoliysolomichev.overyoutube.ui.PcScreen
 import io.github.anatoliysolomichev.overyoutube.ui.PipVideo
 import io.github.anatoliysolomichev.overyoutube.ui.PlayerScreen
+import io.github.anatoliysolomichev.overyoutube.ui.SettingsScreen
 import io.github.anatoliysolomichev.overyoutube.ui.SomedayScreen
 import io.github.anatoliysolomichev.overyoutube.ui.TagsScreen
 import kotlin.math.roundToInt
@@ -49,21 +54,32 @@ class MainActivity : ComponentActivity() {
     /** Окно поверх других приложений (картинка в картинке): видно только видео. */
     private val inPip = mutableStateOf(false)
 
+    /** «Поделиться» → «Найти в архиве»: что искать на экране «Архив». */
+    private val findInArchive = mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        AppSettings.load(this)
         openPlayer.value = intent?.getBooleanExtra(EXTRA_OPEN_PLAYER, false) == true
-        // Недокачанное «Когда-нибудь» докачается, как появится Wi-Fi.
+        if (savedInstanceState == null) takeShared(intent)
+        // Недокачанное в «Загрузках» докачается, как появится Wi-Fi.
         Someday.schedule(this)
         // Играет видео — свернул приложение, и оно продолжается в окне поверх
         // других; на паузе приложение сворачивается как обычно.
-        lifecycleScope.launch { PlayerController.state.collect(::updatePip) }
+        lifecycleScope.launch {
+            PlayerController.state.collect {
+                updatePip(it)
+                updateScreenOn()
+            }
+        }
+        lifecycleScope.launch { AppSettings.screenOn.collect { updateScreenOn() } }
         setContent {
             OverYouTubeTheme {
                 val vm: FeedViewModel = viewModel()
                 val player by PlayerController.state.collectAsStateWithLifecycle()
                 var screen by rememberSaveable { mutableStateOf("feed") }
-                // Куда вернуться из плеера: в ленту, на «На ПК» или в историю.
+                // Куда вернуться из плеера: в ленту, на «На ПК», в историю, в «Загрузки».
                 var playerBack by rememberSaveable { mutableStateOf("feed") }
                 var archiveFor by remember { mutableStateOf<FeedItem?>(null) }
                 val openPlayerFrom = { from: String -> playerBack = from; screen = "player" }
@@ -72,6 +88,15 @@ class MainActivity : ComponentActivity() {
                     if (openPlayer.value) {
                         if (screen != "player") openPlayerFrom(screen)
                         openPlayer.value = false
+                    }
+                }
+                // Поделились ссылкой «Найти в архиве» — сразу экран «Архив» с поиском.
+                var archiveQuery by rememberSaveable { mutableStateOf<String?>(null) }
+                LaunchedEffect(findInArchive.value) {
+                    findInArchive.value?.let {
+                        archiveQuery = it
+                        screen = "archive"
+                        findInArchive.value = null
                     }
                 }
 
@@ -97,7 +122,8 @@ class MainActivity : ComponentActivity() {
                                 onOpenPlayer = { openPlayerFrom("someday") },
                             )
                             "tags" -> TagsScreen(vm, onBack = { screen = "feed" })
-                            "archive" -> ArchiveScreen(vm, onBack = { screen = "feed" })
+                            "archive" -> ArchiveScreen(vm, onBack = { screen = "feed" }, initialQuery = archiveQuery)
+                            "settings" -> SettingsScreen(onBack = { screen = "feed" })
                             "player" -> PlayerScreen(
                                 vm,
                                 onBack = { screen = playerBack },
@@ -110,7 +136,8 @@ class MainActivity : ComponentActivity() {
                                 onOpenHistory = { screen = "history" },
                                 onOpenSomeday = { screen = "someday" },
                                 onOpenTags = { screen = "tags" },
-                                onOpenArchive = { screen = "archive" },
+                                onOpenArchive = { archiveQuery = null; screen = "archive" },
+                                onOpenSettings = { screen = "settings" },
                             )
                         }
                     }
@@ -131,6 +158,49 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.getBooleanExtra(EXTRA_OPEN_PLAYER, false)) openPlayer.value = true
+        takeShared(intent)
+    }
+
+    /** Ссылка из «Поделиться» → «Найти в архиве». */
+    private fun takeShared(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            findInArchive.value = it
+        }
+    }
+
+    // --- экран не гаснет, пока идёт видео ------------------------------------
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var lastTouch = SystemClock.elapsedRealtime()
+    private val recheckScreen = Runnable { updateScreenOn() }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        lastTouch = SystemClock.elapsedRealtime()
+        updateScreenOn()
+    }
+
+    /**
+     * Пока идёт видео, экран не гаснет — но не дольше, чем задано в настройках
+     * (5 минут без касаний), потом гаснет как обычно у телефона, а звук играет
+     * дальше. На паузе и со звуком без картинки — гаснет как обычно.
+     */
+    private fun updateScreenOn() {
+        handler.removeCallbacks(recheckScreen)
+        val state = PlayerController.state.value
+        val minutes = AppSettings.screenOn.value
+        val left = when {
+            !state.isPlaying || !state.hasVideo || minutes == 0 -> 0L
+            minutes == AppSettings.FOREVER -> Long.MAX_VALUE
+            else -> minutes * 60_000L - (SystemClock.elapsedRealtime() - lastTouch)
+        }
+        if (left > 0) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (left != Long.MAX_VALUE) handler.postDelayed(recheckScreen, left)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     override fun onStart() {

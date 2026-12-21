@@ -143,7 +143,7 @@ fun TagsScreen(vm: FeedViewModel, onBack: () -> Unit) {
             known = tags.orEmpty(),
             onDismiss = { actionFor = null },
             onMerge = { into -> vm.mergeTag(tag.tag, into); actionFor = null },
-            onDelete = { vm.deleteTag(tag.tag, force = tag.uses > 0); actionFor = null },
+            onDelete = { vm.deleteTag(tag.tag); actionFor = null },
         )
     }
 }
@@ -171,9 +171,9 @@ private fun SimilarRow(pair: TagPair, onMerge: (from: String, into: String) -> U
     }
 }
 
-/** Что сделать с тегом: переименовать, слить с другим, удалить. Тег, который
- *  стоит у роликов, удаляется после второго нажатия: он снимется у всех, и из
- *  текста заметок тоже. */
+/** Что сделать с тегом: переименовать или слить с другим (это исправляет тег
+ *  и у роликов, где он стоит, — как опечатку), удалить. Удалить — значит убрать
+ *  из подсказок: у роликов, где тег уже стоит, он остаётся (решено 2026-12-21). */
 @Composable
 private fun TagDialog(
     tag: TagInfo,
@@ -183,7 +183,6 @@ private fun TagDialog(
     onDelete: () -> Unit,
 ) {
     var target by rememberSaveable { mutableStateOf("") }
-    var confirmDelete by rememberSaveable { mutableStateOf(false) }
     val name = target.trim().removePrefix("#").lowercase().replace(Regex("""[\s\-]+"""), "_")
     val existing = known.any { it.tag == name }
     val matches = if (name.isEmpty()) emptyList() else
@@ -215,17 +214,18 @@ private fun TagDialog(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Старое имя запомнится: набранное по привычке само станет новым.",
+                    "Переименовать или слить — тег исправится и у роликов, где он стоит; " +
+                        "старое имя запомнится: набранное по привычке само станет новым.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (confirmDelete) {
-                    Spacer(Modifier.height(8.dp))
+                if (tag.uses > 0) {
+                    Spacer(Modifier.height(6.dp))
                     Text(
-                        "#${tag.tag} снимется у роликов: ${tag.uses} — и из текста их заметок. " +
-                            "Нажми «Удалить» ещё раз.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error,
+                        "Удалить — тег уберётся из подсказок и этого списка. У роликов, " +
+                            "где он уже стоит (${tag.uses}), останется как был.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -237,9 +237,7 @@ private fun TagDialog(
         },
         dismissButton = {
             Row {
-                TextButton(onClick = {
-                    if (tag.uses == 0 || confirmDelete) onDelete() else confirmDelete = true
-                }) { Text("Удалить") }
+                TextButton(onClick = onDelete) { Text("Удалить") }
                 TextButton(onClick = onDismiss) { Text("Отмена") }
             }
         },

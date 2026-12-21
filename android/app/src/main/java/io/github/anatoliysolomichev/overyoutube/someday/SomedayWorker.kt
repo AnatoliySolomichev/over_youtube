@@ -19,7 +19,7 @@ import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 
 /**
- * Скачивает «Посмотреть когда-нибудь» на телефон. Запускается только по Wi-Fi
+ * Скачивает «Загрузки» (до 0.7 — «Посмотреть когда-нибудь») на телефон. Запускается только по Wi-Fi
  * (ограничение WorkManager): берёт список с сервера, стирает то, что из него
  * ушло, и качает недостающее по одному ролику. Пока качает — уведомление:
  * без него Android прервал бы долгое скачивание.
@@ -45,7 +45,7 @@ class SomedayWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                     Someday.fail(context, item, "нет места: лимит 20 ГБ или память телефона почти полна")
                     return Result.success()
                 }
-                foreground("Качаю «Когда-нибудь»: ${n + 1} из ${todo.size}", item.title.orEmpty())
+                foreground("Скачиваю на телефон: ${n + 1} из ${todo.size}", item.title.orEmpty())
                 try {
                     withContext(Dispatchers.IO) { Someday.download(context, item) }
                 } catch (e: Exception) {
@@ -67,7 +67,7 @@ class SomedayWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val manager = applicationContext.getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(CHANNEL) == null) {
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL, "Скачивание «Когда-нибудь»", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(CHANNEL, "Загрузки на телефон", NotificationManager.IMPORTANCE_LOW)
             )
         }
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL)

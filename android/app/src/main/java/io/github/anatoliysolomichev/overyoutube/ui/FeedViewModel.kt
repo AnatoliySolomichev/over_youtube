@@ -48,7 +48,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         val pc: CacheResponse? = null,
         /** Недавно просмотренное; null — ещё не загружено. */
         val history: List<FeedItem>? = null,
-        /** «Посмотреть когда-нибудь» с сервера; null — ещё не загружено или нет связи. */
+        /** «Загрузки» с сервера; null — ещё не загружено или нет связи. */
         val someday: List<FeedItem>? = null,
         /** Реестр тегов: сперва частые; similar — что, возможно, стоит слить. */
         val tags: List<TagInfo>? = null,
@@ -183,7 +183,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Ролик ушёл в архив — отметка в ленте, истории, «Когда-нибудь» и плеере. */
+    /** Ролик ушёл в архив — отметка в ленте, истории, «Загрузках» и плеере. */
     private fun applyArchive(archived: FeedItem) {
         val id = archived.videoId
         fun FeedItem.marked() = if (videoId != id) this else copy(
@@ -220,10 +220,16 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- архив и ПК ------------------------------------------------------------
 
-    fun loadArchive() {
-        viewModelScope.launch {
+    /** Что ищут на экране «Архив»: ссылка на ролик или слова; пусто — последнее. */
+    private var archiveQuery = ""
+    private var archiveJob: Job? = null
+
+    fun loadArchive(query: String = archiveQuery) {
+        archiveQuery = query.trim()
+        archiveJob?.cancel()
+        archiveJob = viewModelScope.launch {
             try {
-                val overview = Api.feed.archiveOverview()
+                val overview = Api.feed.archiveOverview(query = archiveQuery.ifEmpty { null })
                 _state.update { it.copy(archive = overview) }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
@@ -343,7 +349,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { runCatching { Api.feed.add(AddBody.of(item)) } }
     }
 
-    // --- «Посмотреть когда-нибудь» -----------------------------------------
+    // --- «Загрузки» (на сервере — состояние someday) ---------------------------
 
     fun loadSomeday() {
         viewModelScope.launch {
@@ -359,14 +365,14 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** В «Когда-нибудь»: из ленты уходит, на телефон скачивается по Wi-Fi. */
+    /** В «Загрузки»: из ленты уходит, на телефон скачивается по Wi-Fi. */
     fun toSomeday(item: FeedItem, quality: String) {
         Someday.add(context, item, quality)
         _state.update { s -> s.copy(items = s.items.filterNot { it.videoId == item.videoId }) }
         viewModelScope.launch {
             try {
                 Api.feed.toSomeday(AddBody.of(item))
-                _events.emit(Event.Message("В «Когда-нибудь»: ${item.title.orEmpty().take(50)} — скачается по Wi-Fi"))
+                _events.emit(Event.Message("В загрузках: ${item.title.orEmpty().take(50)} — скачается по Wi-Fi"))
                 fetch()
                 loadSomeday()
             } catch (e: Exception) {
@@ -377,7 +383,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Из «Когда-нибудь» обратно в ленту или «Удалить»: файл с телефона стирается. */
+    /** Из «Загрузок» обратно в ленту или «Удалить»: файл с телефона стирается. */
     fun leaveSomeday(item: FeedItem, state: String) {
         _state.update { s -> s.copy(someday = s.someday?.filterNot { it.videoId == item.videoId }) }
         Someday.delete(context, item.videoId)
@@ -425,13 +431,16 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** force — тег стоит у роликов: снять у всех, и из текста их заметок. */
-    fun deleteTag(tag: String, force: Boolean = false) {
+    /** Убрать тег из подсказок. Ролики, где он уже стоит, не трогаем: архив
+     *  остаётся таким, каким его записали (решено 2026-12-21). */
+    fun deleteTag(tag: String) {
         viewModelScope.launch {
             try {
-                Api.feed.deleteTag(tag, force = if (force) 1 else null)
+                val kept = Api.feed.deleteTag(tag).videos
                 _state.update { s -> s.copy(tags = s.tags?.filterNot { it.tag == tag }) }
-                _events.emit(Event.Message("Тег #$tag убран"))
+                _events.emit(Event.Message(
+                    if (kept > 0) "#$tag убран из подсказок — у роликов ($kept) остался" else "Тег #$tag удалён"
+                ))
                 loadTags()
             } catch (e: Exception) {
                 _events.emit(Event.Message(Api.describe(e)))

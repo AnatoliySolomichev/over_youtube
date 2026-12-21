@@ -91,11 +91,29 @@ object Icons {
         moveTo(12f, 8f); lineTo(12f, 12f); lineTo(14.5f, 13.5f)
     }
 
-    /** Стрелка вниз в лоток — «Посмотреть когда-нибудь», скачанное на телефон. */
+    /** Стрелка вниз в лоток — «Загрузки», скачанное на телефон. */
     val Download = icon("download") {
         moveTo(12f, 4f); lineTo(12f, 15f)
         moveTo(7.5f, 10.5f); lineTo(12f, 15f); lineTo(16.5f, 10.5f)
         moveTo(5f, 19.5f); lineTo(19f, 19.5f)
+    }
+
+    /** Лупа — поиск. */
+    val Search = icon("search") {
+        moveTo(15.2f, 15.2f); lineTo(20f, 20f)
+        moveTo(17f, 10.5f)
+        arcToRelative(6.5f, 6.5f, 0f, true, true, -13f, 0f)
+        arcToRelative(6.5f, 6.5f, 0f, true, true, 13f, 0f)
+    }
+
+    /** Ползунки — настройки. */
+    val Settings = icon("settings") {
+        moveTo(4f, 7f); lineTo(20f, 7f)
+        moveTo(4f, 12f); lineTo(20f, 12f)
+        moveTo(4f, 17f); lineTo(20f, 17f)
+        moveTo(9f, 4.5f); lineTo(9f, 9.5f)
+        moveTo(15f, 9.5f); lineTo(15f, 14.5f)
+        moveTo(7f, 14.5f); lineTo(7f, 19.5f)
     }
 
     /** Три точки — меню. */

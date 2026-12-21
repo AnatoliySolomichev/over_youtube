@@ -20,6 +20,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -31,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,22 +43,31 @@ import io.github.anatoliysolomichev.overyoutube.data.ArchiveOverview
 import io.github.anatoliysolomichev.overyoutube.data.ArchiveTask
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.data.Notice
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
  * «Архив»: что отправлено в архив и что с ним на ПК — ждёт, качается, скачано,
- * не вышло. Сверху — сам ПК: на связи ли, сколько занято, подключён ли внешний
- * диск, и «Перенести на диск». Раньше это писал Telegram-бот. Нажатие на ролик —
- * его заметка: поправить, дописать теги.
+ * не вышло. Сверху — поиск по всему архиву: ссылка на ролик (есть ли он там и
+ * что о нём записано) или слова из названия, заметки, тегов. Дальше — сам ПК:
+ * на связи ли, сколько занято, подключён ли внешний диск, и «Перенести на
+ * диск». Раньше это писал Telegram-бот. Нажатие на ролик — его заметка.
+ *
+ * initialQuery — ссылка, пришедшая через «Поделиться» → «Найти в архиве».
  */
 @Composable
-fun ArchiveScreen(vm: FeedViewModel, onBack: () -> Unit) {
+fun ArchiveScreen(vm: FeedViewModel, onBack: () -> Unit, initialQuery: String? = null) {
     val state by vm.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     var noteFor by remember { mutableStateOf<FeedItem?>(null) }
+    var query by rememberSaveable(initialQuery) { mutableStateOf(initialQuery.orEmpty()) }
 
     BackHandler(onBack = onBack)
-    LaunchedEffect(Unit) { vm.loadArchive() }
+    LaunchedEffect(query) {
+        // Набирают — ждём паузы, чтобы не спрашивать сервер на каждую букву.
+        if (query.isNotBlank()) delay(350)
+        vm.loadArchive(query)
+    }
     LaunchedEffect(Unit) {
         vm.events.collect { event ->
             if (event is FeedViewModel.Event.Message) {
@@ -99,10 +110,47 @@ fun ArchiveScreen(vm: FeedViewModel, onBack: () -> Unit) {
                 CircularProgressIndicator(Modifier.align(Alignment.Center))
                 return@Box
             }
+            val searching = query.isNotBlank()
+            // Ответ сервера — на этот ли запрос? Иначе ждём, прежнее не показываем.
+            val current = overview.query == query.trim().ifEmpty { null }
             LazyColumn(Modifier.fillMaxSize()) {
-                item(key = "pc") { PcCard(overview, onBackup = { vm.backup() }) }
-                items(overview.notices, key = { "notice-" + it.id }) { NoticeRow(it) }
-                if (overview.tasks.isEmpty()) {
+                item(key = "search") {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        label = { Text("Найти: ссылка на ролик или слова") },
+                        singleLine = true,
+                        leadingIcon = { Icon(Icons.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (query.isNotEmpty()) {
+                                IconButton(onClick = { query = "" }) {
+                                    Icon(Icons.Close, contentDescription = "Очистить")
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+                if (searching) {
+                    item(key = "found") {
+                        val link = "youtu" in query.lowercase() || "://" in query
+                        Text(
+                            when {
+                                !current -> "Ищу…"
+                                overview.tasks.isNotEmpty() -> "Найдено: ${overview.tasks.size}"
+                                link -> "Этого ролика в архиве нет."
+                                else -> "В архиве такого не нашлось."
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
+                } else {
+                    item(key = "pc") { PcCard(overview, onBackup = { vm.backup() }) }
+                    items(overview.notices, key = { "notice-" + it.id }) { NoticeRow(it) }
+                }
+                if (!searching && current && overview.tasks.isEmpty()) {
                     item(key = "empty") {
                         Text(
                             "Здесь будет то, что отправишь в архив: «В архив…» у ролика в ленте, " +
@@ -113,7 +161,7 @@ fun ArchiveScreen(vm: FeedViewModel, onBack: () -> Unit) {
                         )
                     }
                 }
-                items(overview.tasks, key = { "task-" + it.id }) { task ->
+                items(if (current) overview.tasks else emptyList(), key = { "task-" + it.id }) { task ->
                     TaskRow(task, onClick = task.videoId?.let { { noteFor = task.asItem(); vm.prepareArchive() } })
                 }
             }

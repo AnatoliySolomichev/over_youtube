@@ -41,6 +41,20 @@
             </intent-filter>
         </activity>
 
+        <!-- «Поделиться» → «Найти в архиве»: есть ли ролик в архиве и что о нём
+             записано — открывается экран «Архив» с поиском по ссылке. -->
+        <activity-alias
+            android:name=".FindInArchive"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:label="@string/find_label">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity-alias>
+
         <!-- «Поделиться» из YouTube: ролик встаёт в ленту наверх. Своего экрана нет —
              только всплывающее сообщение. -->
         <activity

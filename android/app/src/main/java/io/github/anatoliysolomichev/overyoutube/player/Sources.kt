@@ -115,7 +115,7 @@ object Sources {
         return ProgressiveMediaSource.Factory(PcLink.dataSourceFactory()).createMediaSource(mediaItem)
     }
 
-    /** Скачанное на телефон («Когда-нибудь»): видео и звук — отдельные файлы,
+    /** Скачанное на телефон («Загрузки»): видео и звук — отдельные файлы,
      *  плеер играет их вместе. video = null — только звук. */
     fun localSource(video: File?, audio: File, item: FeedItem): MediaSource {
         val factory = ProgressiveMediaSource.Factory(FileDataSource.Factory())

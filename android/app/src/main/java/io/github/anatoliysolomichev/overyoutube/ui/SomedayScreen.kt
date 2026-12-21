@@ -34,7 +34,7 @@ import io.github.anatoliysolomichev.overyoutube.someday.Someday
 import kotlinx.coroutines.launch
 
 /**
- * «Посмотреть когда-нибудь»: отложенное вне ленты. Всё отсюда скачивается на
+ * «Загрузки» (до 0.7 — «Посмотреть когда-нибудь»): отложенное вне ленты. Всё отсюда скачивается на
  * телефон по Wi-Fi и смотрится без интернета. Без связи список берётся из того,
  * что уже лежит на телефоне.
  */
@@ -78,7 +78,7 @@ fun SomedayScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
                 },
                 title = {
                     Column {
-                        Text("Когда-нибудь")
+                        Text("Загрузки")
                         Text(
                             (if (offline) "без связи — только скачанное · " else "${items.size} · ") +
                                 "на телефоне ${humanBytes(used)} из ${humanBytes(Someday.LIMIT_BYTES)}",
@@ -100,7 +100,7 @@ fun SomedayScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
             if (items.isEmpty()) {
                 Text(
                     if (offline) "Без связи, а на телефоне ничего не скачано."
-                    else "Здесь пусто.\n\nВ меню ролика — «Посмотреть когда-нибудь…»: " +
+                    else "Здесь пусто.\n\nВ меню ролика — «Скачать на телефон…»: " +
                         "ролик уйдёт сюда из ленты и скачается на телефон по Wi-Fi.",
                     style = MaterialTheme.typography.bodyLarge,
                     textAlign = TextAlign.Center,

@@ -124,9 +124,8 @@ fun ArchiveDialog(
                     }
                     return@Column
                 }
-                // Заглавную в начале предложений ставит сама клавиатура (Shift
-                // включён в пустом поле); текст посреди набора не трогаем — на
-                // клавиатуре Samsung такие правки двоят буквы.
+                // В начале клавиатура сама включает Shift; выключил его — значит,
+                // так и задумано: текст не правим (решено 2026-12-21).
                 OutlinedTextField(
                     value = comment,
                     onValueChange = { comment = it },
@@ -175,7 +174,7 @@ fun ArchiveDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onConfirm(capitalizeFirst(comment.text), if (editing) null else profile) },
+                onClick = { onConfirm(comment.text, if (editing) null else profile) },
                 enabled = loaded,
             ) { Text(if (editing) "Сохранить" else "В архив") }
         },
@@ -183,17 +182,6 @@ fun ArchiveDialog(
             TextButton(onClick = onDismiss) { Text("Отмена") }
         },
     )
-}
-
-/**
- * Первая буква заметки — заглавная: «хорошая лекция» → «Хорошая лекция». При
- * наборе её ставит клавиатура; это — на случай, если не поставила (вставили
- * текст, клавиатура без автозаглавных). Заметка с тега так и начинается с тега.
- */
-internal fun capitalizeFirst(text: String): String {
-    val first = text.indexOfFirst { !it.isWhitespace() }
-    if (first < 0 || !text[first].isLowerCase()) return text
-    return text.substring(0, first) + text[first].uppercaseChar() + text.substring(first + 1)
 }
 
 private val TAG_IN_TEXT = Regex("""#([^\s#]+)""")
