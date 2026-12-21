@@ -49,6 +49,9 @@ class AgentConfig:
     # Раздача ленты на ПК телефону по домашней сети; 0 — выключена.
     lan_port: int = 8098
     lan_host: str = "0.0.0.0"
+    # Постоянный ключ телефона для домашней сети: без сервера ключ выдавать
+    # некому. Тот же — в android/local.properties (overyoutube.pc_key).
+    lan_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -168,6 +171,7 @@ def load(path: Path | str | None = None) -> Config:
             poll_seconds=float(ag.get("poll_seconds", 60)),
             lan_port=int(ag.get("lan_port", 8098)),
             lan_host=str(ag.get("lan_host", "0.0.0.0")),
+            lan_key=str(ag.get("lan_key", "")),
         ),
         storage=StorageConfig(
             buffer=_resolve(st.get("buffer", "~/YouTube-буфер")),

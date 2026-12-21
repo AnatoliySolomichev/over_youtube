@@ -77,6 +77,12 @@ hub_url = "http://127.0.0.1:8080"
 # Тот же секрет, что в [hub].token
 token = ""
 
+# Постоянный ключ телефона в домашней сети — для приложения без сервера:
+# задания архива и заметки оно приносит сюда само (порт lan_port). Тот же
+# ключ — overyoutube.pc_key в android/local.properties.
+# Сгенерируй: python -c "import secrets; print(secrets.token_urlsafe(24))"
+lan_key = ""
+
 # Как часто спрашивать сервер о новых заданиях, когда очередь пуста.
 poll_seconds = 60
 

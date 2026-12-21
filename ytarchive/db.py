@@ -119,6 +119,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS transcripts USING fts5(
 """
 
 
+# Ошибки, которые проходят сами: YouTube временно не пускает (403, 429),
+# сеть моргнула. Такое задание через несколько часов пробуем снова.
+TRANSIENT_ERRORS = (
+    "HTTP Error 403", "HTTP Error 429", "timed out", "Connection reset",
+    "Connection refused", "Temporary failure", "Remote end closed",
+    "Read timed out", "IncompleteRead",
+)
+
+
 @dataclass
 class QueueItem:
     id: int
@@ -744,6 +753,25 @@ class Database:
             "SELECT 1 FROM agent_commands WHERE command = ? AND taken_at IS NULL",
             (command,),
         ).fetchone() is not None
+
+    def retry_failed(self, *, after: float = 3 * 3600, max_attempts: int = 3) -> int:
+        """Возвращает в очередь не скачавшееся из-за временной беды (403,
+        429, сеть) — через after секунд, не больше max_attempts попыток.
+        Ролик, закрытый в стране или удалённый, не повторяется."""
+        rows = self.conn.execute(
+            "SELECT id, error FROM queue WHERE status = 'failed' "
+            "AND attempts < ? AND finished_at < ?",
+            (max_attempts, time.time() - after),
+        ).fetchall()
+        ids = [r["id"] for r in rows
+               if any(marker in (r["error"] or "") for marker in TRANSIENT_ERRORS)]
+        if ids:
+            self.conn.executemany(
+                "UPDATE queue SET status = 'pending', error = NULL WHERE id = ?",
+                [(i,) for i in ids],
+            )
+            self.conn.commit()
+        return len(ids)
 
     def requeue_stale(self, older_than: float) -> int:
         """Возвращает в очередь задания, взятые агентом и не завершённые.

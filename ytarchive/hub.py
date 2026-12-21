@@ -89,8 +89,10 @@ class Hub:
         if denied := await self._guard(request):
             return denied
 
-        # Задания, брошенные выключенным посреди работы ПК, возвращаем в строй.
+        # Задания, брошенные выключенным посреди работы ПК, возвращаем в строй,
+        # а не скачавшиеся из-за 403 или 429 — повторяем через несколько часов.
         self.db.requeue_stale(STALE_TASK_SECONDS)
+        self.db.retry_failed()
 
         limit = int(request.query.get("limit", 5))
         tasks = self.db.claim_tasks(
