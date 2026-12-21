@@ -10,7 +10,7 @@
 # Путь и пользователя ниже поправь под свой сервер.
 
 [Unit]
-Description=YouTube archive hub (Telegram)
+Description=over_youtube hub: API ленты и очередь архива
 After=network-online.target docker.service
 Wants=network-online.target
 
