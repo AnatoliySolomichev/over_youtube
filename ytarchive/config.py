@@ -10,13 +10,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 @dataclass(frozen=True)
-class TelegramConfig:
-    bot_token: str
-    channel_id: int
-    owner_id: int = 0
-
-
-@dataclass(frozen=True)
 class HubConfig:
     listen_host: str = "127.0.0.1"
     listen_port: int = 8080
@@ -95,14 +88,11 @@ class ToolsConfig:
 @dataclass(frozen=True)
 class TagsConfig:
     normalize: bool = True
-    suggest_similar: bool = True
-    similarity_threshold: float = 0.85
 
 
 @dataclass(frozen=True)
 class Config:
     role: str
-    telegram: TelegramConfig
     hub: HubConfig
     agent: AgentConfig
     storage: StorageConfig
@@ -138,7 +128,7 @@ def load(path: Path | str | None = None) -> Config:
     with path.open("rb") as fh:
         raw = tomllib.load(fh)
 
-    tg = raw.get("telegram", {})
+    # [telegram] из старых конфигов не читается: бота больше нет (21.12.2026).
     hb = raw.get("hub", {})
     ag = raw.get("agent", {})
     st = raw.get("storage", {})
@@ -165,11 +155,6 @@ def load(path: Path | str | None = None) -> Config:
 
     return Config(
         role=role,
-        telegram=TelegramConfig(
-            bot_token=tg.get("bot_token", ""),
-            channel_id=int(tg.get("channel_id", 0)),
-            owner_id=int(tg.get("owner_id", 0)),
-        ),
         hub=HubConfig(
             listen_host=hb.get("listen_host", "127.0.0.1"),
             listen_port=int(hb.get("listen_port", 8080)),
@@ -206,8 +191,6 @@ def load(path: Path | str | None = None) -> Config:
         ),
         tags=TagsConfig(
             normalize=bool(tg_tags.get("normalize", True)),
-            suggest_similar=bool(tg_tags.get("suggest_similar", True)),
-            similarity_threshold=float(tg_tags.get("similarity_threshold", 0.85)),
         ),
         path=path,
         feed=FeedConfig(

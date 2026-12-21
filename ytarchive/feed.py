@@ -380,6 +380,59 @@ class Feed:
         self.conn.commit()
         return self.get(video_id)
 
+    def add_archived(self, video_id: str, *, title: str = "",
+                     channel_id: str = "", channel_title: str = "",
+                     published_at: float | None = None,
+                     duration: int | None = None,
+                     is_short: bool = False) -> dict:
+        """Ролик не из ленты (из похожих), отправленный в архив: заводим его
+        сразу в истории, а не в ленте — смотреть его потом никто не просил.
+        Ролик, который в ленте уже есть, остаётся, где был."""
+        if not links.is_video_id(video_id):
+            raise ValueError(f"не похоже на id ролика: {video_id!r}")
+        if not self.get(video_id):
+            now = time.time()
+            self.conn.execute(
+                """
+                INSERT INTO feed(video_id, channel_id, channel_title, title,
+                                 published_at, is_short, source, added_at,
+                                 sort_at, state, duration, state_at)
+                VALUES(?, ?, ?, ?, ?, ?, 'manual', ?, ?, 'archived', ?, ?)
+                """,
+                (video_id, channel_id, channel_title, title, published_at or now,
+                 int(is_short), now, published_at or now, duration, now),
+            )
+            self.conn.commit()
+        return self.get(video_id)
+
+    def missing_durations(self, limit: int = 200) -> list[tuple[str, str]]:
+        """Ролики ленты без длительности: (id, канал). RSS её не отдаёт.
+        Shorts не в счёт — они и так короткие, а на странице канала их
+        длительности нет."""
+        rows = self.conn.execute(
+            """
+            SELECT video_id, channel_id FROM feed
+            WHERE duration IS NULL AND is_short = 0
+              AND state IN ('new', 'started', 'someday')
+              AND channel_id IS NOT NULL AND channel_id != ''
+            ORDER BY sort_at
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [(r["video_id"], r["channel_id"]) for r in rows]
+
+    def set_durations(self, durations: dict[str, int]) -> int:
+        """Длительности со страницы канала. Ту, что прислал плеер, не
+        трогаем: она точнее. Возвращает, скольким роликам дописали."""
+        before = self.conn.total_changes
+        self.conn.executemany(
+            "UPDATE feed SET duration = ? WHERE video_id = ? AND duration IS NULL",
+            [(int(d), v) for v, d in durations.items() if d and d > 0],
+        )
+        self.conn.commit()
+        return self.conn.total_changes - before
+
     def someday(self) -> list[dict]:
         """«Посмотреть когда-нибудь» — сперва отложенное последним."""
         rows = self.conn.execute(
@@ -411,16 +464,23 @@ class Feed:
 
     def set_state(self, video_id: str, state: str) -> dict | None:
         """Просмотрено, «удалить» (dismissed) или обратно в ленту (отмена).
-        None — такого ролика нет."""
+        None — такого ролика нет.
+
+        Ролик в состоянии archived — из истории, ушедший в архив не из
+        ленты: досмотренным или «удалённым» он не становится, иначе пропал
+        бы из истории архива. Вернуть его в ленту можно."""
         if state not in STATES:
             raise ValueError(
                 f"неизвестное состояние {state!r}, бывает: "
                 f"{', '.join(sorted(STATES))}"
             )
         cur = self.conn.execute(
-            "UPDATE feed SET state = ?, state_at = ? WHERE video_id = ?",
-            (state, time.time(), video_id),
+            "UPDATE feed SET state = ?, state_at = ? WHERE video_id = ? "
+            "AND NOT (state = 'archived' AND ? IN ('watched', 'dismissed', 'started'))",
+            (state, time.time(), video_id, state),
         )
+        if not cur.rowcount and self.get(video_id) is not None:
+            return self.get(video_id)
         self.conn.commit()
         if not cur.rowcount:
             return None

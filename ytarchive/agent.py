@@ -114,13 +114,15 @@ class Agent:
         # Комментарий и теги пришли вместе с заданием — они уже написаны,
         # пока ты смотрел ролик. Кладём в базу до скачивания, чтобы
         # notes.md появился сразу вместе с папкой.
-        if task.get("video_id") and (task.get("comment") or task.get("tags")):
+        if task.get("video_id") and (task.get("comment") or task.get("tags")
+                                     or task.get("note_updated_at")):
             self.db.save_note(
                 task["video_id"],
                 text=task.get("comment") or "",
-                raw=task.get("comment") or "",
+                raw=task.get("raw") or task.get("comment") or "",
                 tag_list=task.get("tags") or [],
                 message_id=task.get("message_id"),
+                updated_at=task.get("note_updated_at"),
             )
 
         try:
@@ -152,6 +154,42 @@ class Agent:
             "had_chapters": result.had_chapters,
             "folder": str(result.folder.relative_to(self.cfg.storage.buffer)),
         })
+
+    async def _apply_notes(self, session: aiohttp.ClientSession,
+                           notes: list[dict]) -> None:
+        """Правки заметок к уже забранным роликам: в базу и в notes.md — в
+        буфере сразу, на внешнем диске, если он подключён, иначе при
+        переносе. Сервер ждёт отчёта: без него пришлёт правку снова."""
+        saved = []
+        for note in notes:
+            video_id = str(note.get("video_id") or "")
+            if not links.is_video_id(video_id):
+                continue
+            self.db.save_note(
+                video_id,
+                text=note.get("text") or "",
+                raw=note.get("raw") or "",
+                tag_list=[str(t) for t in note.get("tags") or []],
+                updated_at=note.get("updated_at"),
+            )
+            try:
+                written = await asyncio.to_thread(backupmod.sync_note, self.cfg, self.db, video_id)
+            except OSError as exc:
+                log.warning("notes.md у %s не переписан: %s", video_id, exc)
+                written = False
+            log.info("заметка к %s обновлена%s", video_id,
+                     "" if written else " — notes.md перепишется позже")
+            saved.append({"video_id": video_id, "updated_at": note.get("updated_at")})
+        if not saved:
+            return
+        try:
+            async with session.post(
+                f"{self.base}/agent/notes", json={"saved": saved}, headers=self._headers
+            ) as resp:
+                resp.raise_for_status()
+        except Exception as exc:
+            # Не страшно: сервер пришлёт правки снова, сохранить их ещё раз можно.
+            log.warning("отчёт о заметках не дошёл: %s", exc)
 
     async def _run_command(self, command: str) -> None:
         if command != "backup":
@@ -325,6 +363,8 @@ class Agent:
 
             for command in data.get("commands", []):
                 await self._run_command(command)
+
+            await self._apply_notes(session, data.get("notes") or [])
 
             tasks = data.get("tasks", [])
             if tasks:

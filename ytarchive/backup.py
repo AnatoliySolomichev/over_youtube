@@ -72,6 +72,41 @@ def _rsync(src: Path, dst: Path) -> None:
         raise RuntimeError(result.stderr.strip() or f"rsync вернул {result.returncode}")
 
 
+def sync_note(cfg: Config, db: Database, video_id: str) -> bool:
+    """Переписывает notes.md ролика там, где он лежит: в буфере на ПК и, если
+    ролик уже перенесён, на внешнем диске. True — notes.md везде свежий;
+    False — ролик ещё качается или диск не подключён: тогда notes.md
+    допишет скачивание или следующий перенос."""
+    video = db.video_exists(video_id)
+    note = db.get_note(video_id)
+    if video is None or note is None or not video["folder"]:
+        return False
+
+    def write(folder: Path) -> None:
+        storage.write_notes(
+            folder,
+            comment=note["text"] or "",
+            tag_list=db.video_tags(video_id),
+            url=video["url"] or "",
+            title=video["title"] or folder.name,
+            updated=note["updated_at"],
+        )
+
+    in_buffer = cfg.storage.buffer / video["folder"]
+    if in_buffer.is_dir():
+        write(in_buffer)
+    if video["archived_at"]:
+        on_disk = cfg.storage.archive / video["folder"]
+        done = archive_available(cfg) and on_disk.is_dir()
+        if done:
+            write(on_disk)
+    else:
+        done = in_buffer.is_dir()
+    if done:
+        db.mark_note_synced(video_id)
+    return done
+
+
 def run(cfg: Config, db: Database) -> BackupReport:
     if not archive_available(cfg):
         raise ArchiveUnavailable(
@@ -81,25 +116,14 @@ def run(cfg: Config, db: Database) -> BackupReport:
 
     report = BackupReport()
 
-    # Сначала — правки комментариев к тому, что уже уехало на диск.
-    # Комментарий можно поправить и через месяц после скачивания.
+    # Сначала — правки заметок к тому, что уже уехало на диск. Заметку можно
+    # поправить и через месяц после скачивания.
     for note in db.notes_needing_sync():
-        folder = cfg.storage.archive / note["folder"]
-        if not folder.is_dir():
-            continue
         try:
-            storage.write_notes(
-                folder,
-                comment=note["text"] or "",
-                tag_list=db.video_tags(note["video_id"]),
-                url="",
-                title=folder.name,
-                updated=note["updated_at"],
-            )
-            db.mark_note_synced(note["video_id"])
-            report.notes_synced += 1
+            if sync_note(cfg, db, note["video_id"]):
+                report.notes_synced += 1
         except OSError as exc:
-            log.warning("не удалось обновить notes.md в %s: %s", folder, exc)
+            log.warning("не удалось обновить notes.md у %s: %s", note["video_id"], exc)
 
     for row in db.buffer_videos():
         src = cfg.storage.buffer / row["folder"]

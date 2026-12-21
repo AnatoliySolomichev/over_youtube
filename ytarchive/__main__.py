@@ -1,9 +1,8 @@
 """Командная строка.
 
     python -m ytarchive doctor          проверить окружение
-    python -m ytarchive channel -w 60   найти id канала (напиши в него что-нибудь)
     python -m ytarchive run             запустить hub (сервер) или agent (ПК)
-    python -m ytarchive get <url> [-p]  скачать вручную, без Telegram
+    python -m ytarchive get <url> [-p]  скачать вручную
     python -m ytarchive status          что в буфере
     python -m ytarchive backup          перенести на внешний диск
     python -m ytarchive find <текст>    поиск по транскриптам
@@ -42,7 +41,7 @@ def cmd_doctor(cfg, _args) -> int:
     """Проверяет всё, без чего система молча ломается.
 
     Набор проверок зависит от роли: серверу не нужен ffmpeg и внешний диск,
-    агенту — токен бота.
+    агенту — токен приложения.
     """
     ok = True
     is_hub = cfg.role == "hub"
@@ -150,11 +149,6 @@ def cmd_doctor(cfg, _args) -> int:
 
     print("\nСвязь:")
     if is_hub:
-        tg = cfg.telegram
-        check("bot_token", bool(tg.bot_token), "получи у @BotFather")
-        check("channel_id", bool(tg.channel_id),
-              "напиши что-нибудь в канал и запусти: "
-              "python -m ytarchive channel -w 60")
         check("[hub].token", bool(cfg.hub.token),
               'сгенерируй: python -c "import secrets; '
               'print(secrets.token_urlsafe(32))"')
@@ -184,77 +178,8 @@ def cmd_doctor(cfg, _args) -> int:
     return 0 if ok else 1
 
 
-def cmd_channel(cfg, args) -> int:
-    """Находит id канала по свежим сообщениям.
-
-    Из пригласительной ссылки вида t.me/+XXXX id не достаётся никак —
-    Bot API их не разбирает. Зато бот-администратор канала получает каждый
-    пост, и id виден оттуда. Поэтому: напиши что-нибудь в канал и запусти
-    эту команду.
-    """
-    import json
-
-    token = cfg.telegram.bot_token
-    if not token:
-        print("Не заполнен [telegram].bot_token", file=sys.stderr)
-        return 1
-
-    api = f"https://api.telegram.org/bot{token}"
-    wait = int(getattr(args, "wait", 0) or 0)
-
-    try:
-        with urllib.request.urlopen(f"{api}/getMe", timeout=15) as resp:
-            me = json.loads(resp.read())["result"]
-        print(f"Бот: @{me.get('username')} (id={me.get('id')})")
-    except Exception as exc:
-        print(f"Токен не работает: {exc}", file=sys.stderr)
-        return 1
-
-    if wait:
-        print(f"Жду сообщение в канале до {wait} с — напиши туда что-нибудь…")
-
-    # long polling: Telegram придержит ответ, пока не появится апдейт
-    url = f"{api}/getUpdates?limit=100&timeout={wait}"
-    try:
-        with urllib.request.urlopen(url, timeout=wait + 20) as resp:
-            updates = json.loads(resp.read()).get("result", [])
-    except Exception as exc:
-        print(f"Не удалось получить апдейты: {exc}", file=sys.stderr)
-        return 1
-
-    found: dict[int, tuple[str, str]] = {}
-    for upd in updates:
-        for key in ("channel_post", "edited_channel_post", "message",
-                    "my_chat_member"):
-            payload = upd.get(key)
-            if not payload:
-                continue
-            chat = payload["chat"]
-            found[chat["id"]] = (
-                chat.get("type", "?"),
-                chat.get("title") or chat.get("username") or "—",
-            )
-
-    if not found:
-        print(
-            "\nНи одного сообщения не видно. Обычно причина одна из двух:\n"
-            "  • бот не администратор канала — проверь в настройках канала\n"
-            "  • сообщение написано раньше, чем бота добавили: Telegram\n"
-            "    отдаёт боту только то, что появилось после его добавления\n"
-            "\nНапиши в канал новое сообщение и повтори команду."
-        )
-        return 1
-
-    print("\nНайдено:")
-    for chat_id, (kind, title) in found.items():
-        mark = "  ← это канал" if kind == "channel" else ""
-        print(f"  channel_id = {chat_id}   [{kind}] «{title}»{mark}")
-    print("\nВпиши нужный id в [telegram].channel_id")
-    return 0
-
-
 def cmd_get(cfg, args) -> int:
-    """Скачивает ролик вручную — удобно для проверки без Telegram."""
+    """Скачивает ролик вручную, мимо очереди сервера."""
     db = Database(cfg.db_path)
     profile = args.profile or cfg.download.default_profile
 
@@ -545,9 +470,6 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor", help="проверить окружение")
     sub.add_parser("run", help="запустить hub или agent — по role в конфиге")
 
-    p_ch = sub.add_parser("channel", help="найти id канала по сообщению в нём")
-    p_ch.add_argument("-w", "--wait", type=int, default=0,
-                      help="ждать нового сообщения столько секунд")
     sub.add_parser("status", help="что в буфере")
     sub.add_parser("backup", help="перенести на внешний диск")
 
@@ -587,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     handlers = {
-        "doctor": cmd_doctor, "run": cmd_run, "channel": cmd_channel,
+        "doctor": cmd_doctor, "run": cmd_run,
         "get": cmd_get, "status": cmd_status, "backup": cmd_backup,
         "find": cmd_find, "import-takeout": cmd_import_takeout,
         "feed": cmd_feed,

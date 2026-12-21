@@ -77,6 +77,16 @@ def canonical(vid: str) -> str:
     return f"https://www.youtube.com/watch?v={vid}"
 
 
+def strip_video_links(text: str) -> str:
+    """Текст без ссылок на ролики — заметка из Telegram хранится целым
+    сообщением, вместе со ссылкой, а править её хочется без ссылки."""
+    def drop(match: re.Match) -> str:
+        return "" if video_id(match.group(0).rstrip(".,;:!?)»\"'")) else match.group(0)
+
+    stripped = _URL_RE.sub(drop, text or "")
+    return "\n".join(line.strip() for line in stripped.splitlines()).strip()
+
+
 def extract(text: str) -> list[tuple[str, str]]:
     """Все ролики из текста: пары (video_id, канонический url), без повторов."""
     found: list[tuple[str, str]] = []

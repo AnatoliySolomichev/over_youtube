@@ -14,6 +14,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import tags as tagmod
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
     video_id     TEXT PRIMARY KEY,
@@ -55,7 +57,8 @@ CREATE TABLE IF NOT EXISTS notes (
     text         TEXT,           -- комментарий без тегов
     raw          TEXT,           -- исходный текст сообщения целиком
     updated_at   REAL,
-    synced_at    REAL            -- когда записано в notes.md в архиве
+    synced_at    REAL,           -- когда записано в notes.md в архиве
+    sent_at      REAL            -- у сервера: какая правка (её updated_at) уже у ПК
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -134,7 +137,22 @@ class Database:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Столбцы, которых не было в базах, заведённых старыми версиями."""
+        columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(notes)")}
+        if "sent_at" not in columns:
+            self.conn.execute("ALTER TABLE notes ADD COLUMN sent_at REAL")
+            # Раньше заметка уходила на ПК только вместе с заданием. Что правили
+            # уже после того, как ПК задание забрал, до него не дошло — это и
+            # отправим; остальное ПК уже знает.
+            self.conn.execute(
+                "UPDATE notes SET sent_at = updated_at WHERE NOT EXISTS ("
+                "  SELECT 1 FROM queue q WHERE q.video_id = notes.video_id"
+                "  AND q.started_at IS NOT NULL AND q.started_at < notes.updated_at)"
+            )
 
     def close(self) -> None:
         self.conn.close()
@@ -292,22 +310,26 @@ class Database:
         raw: str,
         tag_list: list[str],
         message_id: int | None = None,
+        updated_at: float | None = None,
     ) -> None:
         """Сохраняет комментарий и теги. Вызывается и при первом появлении
-        сообщения, и при каждой его правке."""
+        заметки, и при каждой её правке. updated_at — время правки, если оно
+        уже известно: ПК берёт его у сервера, чтобы в notes.md стояло время
+        самой правки, а не того, когда она доехала."""
         now = time.time()
         self.conn.execute(
             """
             INSERT INTO notes(video_id, message_id, text, raw, updated_at)
             VALUES(?, ?, ?, ?, ?)
             ON CONFLICT(video_id) DO UPDATE SET
-                message_id = excluded.message_id,
+                message_id = COALESCE(excluded.message_id, notes.message_id),
                 text = excluded.text,
                 raw = excluded.raw,
                 updated_at = excluded.updated_at,
-                synced_at = NULL
+                synced_at = NULL,
+                sent_at = NULL
             """,
-            (video_id, message_id, text, raw, now),
+            (video_id, message_id, text, raw, updated_at or now),
         )
 
         # Теги перезаписываем целиком: убранный из комментария тег должен
@@ -350,6 +372,55 @@ class Database:
         return self.conn.execute(
             "SELECT * FROM notes WHERE video_id = ?", (video_id,)
         ).fetchone()
+
+    def note(self, video_id: str) -> dict | None:
+        """Заметка с тегами — для правки в приложении."""
+        row = self.get_note(video_id)
+        if row is None:
+            return None
+        return {
+            "video_id": video_id,
+            "text": row["text"] or "",
+            "raw": row["raw"] or "",
+            "tags": self.video_tags(video_id),
+            "updated_at": row["updated_at"],
+        }
+
+    def notes_to_send(self) -> list[dict]:
+        """Правки заметок, которых ещё нет на ПК: задание ПК уже забрал (качает
+        или скачал), а заметку поменяли после этого. Незабранное задание
+        возьмёт заметку с собой."""
+        rows = self.conn.execute(
+            "SELECT video_id, text, raw, updated_at FROM notes n "
+            "WHERE n.sent_at IS NOT n.updated_at AND EXISTS ("
+            "  SELECT 1 FROM queue q WHERE q.video_id = n.video_id"
+            "  AND q.status IN ('running', 'done'))"
+        ).fetchall()
+        return [{**dict(r), "tags": self.video_tags(r["video_id"])} for r in rows]
+
+    def mark_notes_sent(self, saved: list[tuple[str, float]]) -> None:
+        """ПК сохранил эти правки. Если заметку успели поправить ещё раз,
+        у неё уже другой updated_at — эта правка уйдёт следующей."""
+        self.conn.executemany(
+            "UPDATE notes SET sent_at = updated_at "
+            "WHERE video_id = ? AND updated_at = ?",
+            saved,
+        )
+        self.conn.commit()
+
+    def _retag_note(self, video_id: str, old: str, new: str | None, now: float) -> None:
+        """Тег поменялся или снят — то же в тексте заметки; это правка, и
+        она поедет на ПК."""
+        row = self.conn.execute(
+            "SELECT raw FROM notes WHERE video_id = ?", (video_id,)
+        ).fetchone()
+        if row is None:
+            return
+        self.conn.execute(
+            "UPDATE notes SET raw = ?, updated_at = ?, synced_at = NULL, "
+            "sent_at = NULL WHERE video_id = ?",
+            (tagmod.replace_tag(row["raw"] or "", old, new), now, video_id),
+        )
 
     def video_tags(self, video_id: str) -> list[str]:
         return [
@@ -430,27 +501,34 @@ class Database:
             "ON CONFLICT(alias) DO UPDATE SET canonical = excluded.canonical",
             (old, new),
         )
-        # Заметки помечаем: там, где по базе пишется notes.md (у агента),
-        # файл перепишется с новым тегом при ближайшей сверке.
-        if videos:
-            marks = ",".join("?" * len(videos))
-            self.conn.execute(
-                f"UPDATE notes SET synced_at = NULL WHERE video_id IN ({marks})", videos)
+        # Тег меняется и в тексте заметок. Это правка: она уедет на ПК, и
+        # notes.md там перепишется с новым тегом.
+        now = time.time()
+        for video_id in videos:
+            self._retag_note(video_id, old, new, now)
         self.conn.commit()
         return len(videos)
 
-    def delete_tag(self, tag: str) -> None:
-        """Убирает тег из реестра — только если он ни у одного ролика."""
+    def delete_tag(self, tag: str, *, force: bool = False) -> int:
+        """Убирает тег из реестра. Если он стоит у роликов — только с force:
+        тогда тег снимается и с роликов, и из текста их заметок. Возвращает,
+        у скольких роликов тег снят."""
         row = self.conn.execute("SELECT uses FROM tags WHERE tag = ?", (tag,)).fetchone()
         if row is None:
             raise LookupError(f"нет тега #{tag}")
-        used = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM video_tags WHERE tag = ?", (tag,)).fetchone()["n"]
-        if used:
-            raise ValueError(f"#{tag} стоит у {used} роликов — его можно только слить с другим")
+        videos = [r["video_id"] for r in self.conn.execute(
+            "SELECT video_id FROM video_tags WHERE tag = ?", (tag,))]
+        if videos and not force:
+            raise ValueError(f"#{tag} стоит у {len(videos)} роликов — его можно "
+                             f"слить с другим или снять у всех")
+        now = time.time()
+        for video_id in videos:
+            self._retag_note(video_id, tag, None, now)
+        self.conn.execute("DELETE FROM video_tags WHERE tag = ?", (tag,))
         self.conn.execute("DELETE FROM tags WHERE tag = ?", (tag,))
         self.conn.execute("DELETE FROM tag_aliases WHERE canonical = ?", (tag,))
         self.conn.commit()
+        return len(videos)
 
     def resolve_alias(self, tag: str) -> str:
         row = self.conn.execute(
@@ -587,9 +665,60 @@ class Database:
             item = dict(row)
             note = self.get_note(row["video_id"]) if row["video_id"] else None
             item["comment"] = note["text"] if note else ""
+            item["raw"] = note["raw"] if note else ""
+            item["note_updated_at"] = note["updated_at"] if note else None
             item["tags"] = self.video_tags(row["video_id"]) if row["video_id"] else []
             out.append(item)
+        # Заметка уехала вместе с заданием; дальше на ПК поедут только правки.
+        ids = [r["video_id"] for r in rows if r["video_id"]]
+        if ids:
+            marks = ",".join("?" * len(ids))
+            self.conn.execute(
+                f"UPDATE notes SET sent_at = updated_at WHERE video_id IN ({marks})", ids)
+            self.conn.commit()
         return out
+
+    # --- архив глазами приложения ------------------------------------
+
+    def archive_status(self) -> dict[str, dict]:
+        """Последнее задание архива каждого ролика: ждёт ПК, качается,
+        скачано или не вышло."""
+        rows = self.conn.execute(
+            "SELECT video_id, status, profile, error, MAX(id) AS id FROM queue "
+            "WHERE video_id IS NOT NULL GROUP BY video_id"
+        ).fetchall()
+        return {
+            r["video_id"]: {"status": r["status"], "profile": r["profile"],
+                            "error": r["error"]}
+            for r in rows
+        }
+
+    def archive_task(self, video_id: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM queue WHERE video_id = ? ORDER BY id DESC LIMIT 1",
+            (video_id,),
+        ).fetchone()
+
+    def recent_tasks(self, limit: int = 100) -> list[sqlite3.Row]:
+        """Задания архива, сперва свежие: со скачанным названием и размером,
+        если ПК уже отчитался, и с текстом заметки."""
+        return self.conn.execute(
+            "SELECT q.id, q.video_id, q.url, q.profile, q.status, q.error, "
+            "       q.created_at, q.finished_at, v.title, v.channel, v.bytes, "
+            "       v.folder, n.text AS comment "
+            "FROM queue q "
+            "LEFT JOIN videos v ON v.video_id = q.video_id "
+            "LEFT JOIN notes n ON n.video_id = q.video_id "
+            "ORDER BY q.id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    def command_pending(self, command: str) -> bool:
+        """Поручение уже ждёт ПК — второе такое же не нужно."""
+        return self.conn.execute(
+            "SELECT 1 FROM agent_commands WHERE command = ? AND taken_at IS NULL",
+            (command,),
+        ).fetchone() is not None
 
     def requeue_stale(self, older_than: float) -> int:
         """Возвращает в очередь задания, взятые агентом и не завершённые.

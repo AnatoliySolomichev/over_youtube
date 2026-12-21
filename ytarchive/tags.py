@@ -116,9 +116,44 @@ def extract(text: str, *, do_normalize: bool = True) -> list[str]:
     return out
 
 
-def strip_tags(text: str) -> str:
-    """Убирает теги из текста, оставляя только комментарий."""
-    return re.sub(r"\s+", " ", _TAG_RE.sub("", text or "")).strip()
+def strip_tags(text: str, *, keep_lines: bool = False) -> str:
+    """Убирает теги из текста, оставляя только комментарий. keep_lines —
+    абзацы остаются абзацами (для notes.md), иначе всё в одну строку."""
+    if not keep_lines:
+        return re.sub(r"\s+", " ", _TAG_RE.sub("", text or "")).strip()
+    lines = (" ".join(_TAG_RE.sub("", line).split()) for line in (text or "").splitlines())
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def replace_tag(text: str, old: str, new: str | None) -> str:
+    """Меняет в тексте заметки тег old на new, как бы он ни был записан
+    («#Лож», «#лож.» → «#ложь»); new=None — убирает тег. Остальной текст,
+    переводы строк в том числе, не трогает: после слияния или удаления тега
+    заметка читается так же, как её написал человек."""
+    if not text or not old:
+        return text
+    parts: list[str] = []
+    last = 0
+    prev_end = -1
+    for match in _TAG_RE.finditer(text):
+        if not _accept(text, match.start(), prev_end):
+            continue
+        prev_end = match.end()
+        if normalize(match.group(1)) != old:
+            continue
+        parts.append(text[last:match.start()])
+        if new:
+            parts.append(f"#{new}")
+        last = match.end()
+    if not parts:
+        return text
+    parts.append(text[last:])
+    result = "".join(parts)
+    if new is None:
+        # Убранный тег оставляет двойные пробелы и пробелы в конце строк.
+        lines = (re.sub(r"[ \t]{2,}", " ", line).strip() for line in result.splitlines())
+        result = "\n".join(lines).strip()
+    return result
 
 
 def transliterate(tag: str) -> str:

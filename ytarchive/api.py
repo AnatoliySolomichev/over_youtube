@@ -11,7 +11,9 @@
     POST   /api/feed/{id}/state          {state: new|started|watched|dismissed}
     POST   /api/feed/{id}/position       {position, duration}
     POST   /api/feed/{id}/move           {} — в самый верх, {up: N}, {above: id}
-    POST   /api/feed/{id}/archive        {comment, profile} — в архив, как из Telegram
+    POST   /api/feed/{id}/archive        {comment, profile} — в архив; из ленты не уходит
+    GET    /api/feed/{id}/note           заметка: текст с #тегами для правки
+    POST   /api/feed/{id}/note           {comment} — поправить; правка доедет до notes.md
     POST   /api/feed/{id}/cache/delete   стереть копию с домашнего ПК
     GET    /api/history?limit=100        недавно просмотренное, сперва свежее
     GET    /api/cache                    что лежит на ПК; сперва ждущее решения,
@@ -22,12 +24,17 @@
     POST   /api/import                   {subscriptions: [...], watched: [...]}
     POST   /api/refresh                  внеочередной обход каналов
     GET    /api/meta                     профили качества для архива
+    GET    /api/archive?limit=100        задания архива, ПК и его диск, предупреждения
+    POST   /api/archive/backup           поручить ПК перенос на внешний диск
     GET    /api/someday                  «Посмотреть когда-нибудь», сперва свежее
     POST   /api/someday                  {video_id, title, …} — отложить туда
     GET    /api/tags                     реестр тегов, сперва частые, и похожие пары
     POST   /api/tags                     {text: "#а #б"} или {tags: [...]} — завести
     POST   /api/tags/merge               {from, into} — слить или переименовать
-    DELETE /api/tags/{tag}               убрать из реестра (если ни у одного ролика)
+    DELETE /api/tags/{tag}?force=1       убрать из реестра; force — снять и у роликов
+
+У роликов в ответах есть archive: последнее задание архива — pending (ждёт
+ПК), running (качается), done, failed, skipped; null — в архив не отправлен.
 """
 
 from __future__ import annotations
@@ -85,7 +92,23 @@ async def _body(request: web.Request) -> dict:
 
 Lookup = Callable[[str], Awaitable["tuple[str, str] | None"]]
 Archive = Callable[[str, str, "str | None"], Awaitable[dict]]
+EditNote = Callable[[str, str], Awaitable[dict]]
 PcStatus = Callable[[], dict]
+Overview = Callable[[int], dict]
+Backup = Callable[[], dict]
+
+
+def editable_comment(note: dict | None) -> str:
+    """Заметка в том виде, в каком её правят: текст с #тегами. Заметка из
+    Telegram хранится целым сообщением — ссылку на ролик убираем. Нет
+    исходного текста — собираем из комментария и тегов."""
+    if not note:
+        return ""
+    raw = links.strip_video_links(note.get("raw") or "")
+    if raw:
+        return raw
+    tags = " ".join(f"#{t}" for t in note.get("tags") or [])
+    return "\n".join(part for part in (note.get("text") or "", tags) if part)
 
 
 class AppApi:
@@ -95,13 +118,19 @@ class AppApi:
                  archive: Archive | None = None,
                  meta: dict | None = None,
                  pc_status: PcStatus | None = None,
-                 db=None):
+                 db=None,
+                 edit_note: EditNote | None = None,
+                 overview: Overview | None = None,
+                 backup: Backup | None = None):
         """lookup(video_id) → (название, канал) — для роликов, добавленных
         по ссылке без названия (в hub это rss.lookup_video).
         archive(video_id, комментарий, профиль) — ставит ролик в очередь
-        архива, как ссылка из Telegram; meta — профили качества;
+        архива с заметкой; meta — профили качества;
         pc_status() — домашний ПК: на связи ли и как достучаться до него
-        дома по Wi-Fi; db — база hub (Database) с реестром тегов."""
+        дома по Wi-Fi; db — база hub (Database) с реестром тегов и очередью
+        архива. edit_note(video_id, текст) — поправить заметку, как hub
+        разбирает теги; overview(limit) — задания архива и ПК для приложения;
+        backup() — поручить ПК перенос на внешний диск."""
         self.feed = feed
         self._tokens = [t.encode() for t in tokens if t]
         self.refresher = refresher
@@ -110,6 +139,9 @@ class AppApi:
         self.meta = meta or {}
         self.pc_status = pc_status
         self.db = db
+        self.edit_note = edit_note
+        self.overview = overview
+        self.backup = backup
 
     def routes(self) -> list[web.RouteDef]:
         g = self._guarded
@@ -121,6 +153,8 @@ class AppApi:
             web.post("/api/feed/{video_id}/position", g(self.set_position)),
             web.post("/api/feed/{video_id}/move", g(self.move)),
             web.post("/api/feed/{video_id}/archive", g(self.to_archive)),
+            web.get("/api/feed/{video_id}/note", g(self.get_note)),
+            web.post("/api/feed/{video_id}/note", g(self.set_note)),
             web.post("/api/feed/{video_id}/cache/delete", g(self.cache_delete)),
             web.get("/api/cache", g(self.get_cache)),
             web.get("/api/history", g(self.get_history)),
@@ -131,6 +165,8 @@ class AppApi:
             web.post("/api/tags/merge", g(self.merge_tags)),
             web.delete("/api/tags/{tag}", g(self.delete_tag)),
             web.get("/api/meta", g(self.get_meta)),
+            web.get("/api/archive", g(self.get_archive)),
+            web.post("/api/archive/backup", g(self.start_backup)),
             web.get("/api/channels", g(self.get_channels)),
             web.post("/api/channels", g(self.subscribe)),
             web.delete("/api/channels/{channel_id}", g(self.unsubscribe)),
@@ -160,10 +196,24 @@ class AppApi:
                 return _error(400, str(exc))
         return wrapped
 
+    def _with_archive(self, items: list[dict]) -> list[dict]:
+        """Отметка «в архиве» у каждого ролика: последнее задание архива."""
+        status = self.db.archive_status() if self.db is not None else {}
+        for item in items:
+            task = status.get(item["video_id"])
+            item["archive"] = task["status"] if task else None
+            item["archive_profile"] = task["profile"] if task else None
+            item["archive_error"] = task["error"] if task else None
+        return items
+
+    def _one(self, item: dict) -> dict:
+        return self._with_archive([item])[0]
+
     # --- лента --------------------------------------------------------
 
     async def get_feed(self, request: web.Request) -> web.Response:
-        items = self.feed.items(shorts=_flag(request.query.get("shorts"), True))
+        items = self._with_archive(
+            self.feed.items(shorts=_flag(request.query.get("shorts"), True)))
         return web.json_response({
             "items": items,
             "count": len(items),
@@ -194,7 +244,7 @@ class AppApi:
             duration=_optional_int(body.get("duration"), "duration"),
             is_short=_flag(body.get("is_short"), False),
         )
-        return web.json_response(item)
+        return web.json_response(self._one(item))
 
     async def set_state(self, request: web.Request) -> web.Response:
         body = await _body(request)
@@ -203,7 +253,7 @@ class AppApi:
         )
         if item is None:
             raise NotFound("этого ролика нет в ленте")
-        return web.json_response(item)
+        return web.json_response(self._one(item))
 
     async def set_position(self, request: web.Request) -> web.Response:
         body = await _body(request)
@@ -244,36 +294,75 @@ class AppApi:
         body = await _body(request)
         video_id = request.match_info["video_id"]
         if self.feed.get(video_id) is None:
-            # Ролик не из ленты — например, из похожих: сперва заводим его.
+            # Ролик не из ленты — например, из похожих: заводим его сразу
+            # в истории, в ленту он не встаёт.
             if not links.is_video_id(video_id) or not body.get("title"):
                 raise NotFound("этого ролика нет в ленте")
-            self.feed.add_video(video_id, **self._video_fields(body))
+            self.feed.add_archived(video_id, **self._video_fields(body))
         profile = body.get("profile")
         item = await self.archive(
             video_id,
             str(body.get("comment") or ""),
             None if profile is None else str(profile),
         )
-        return web.json_response(item)
+        return web.json_response(self._one(item))
+
+    async def get_note(self, request: web.Request) -> web.Response:
+        db = self._registry()
+        video_id = request.match_info["video_id"]
+        note = db.note(video_id)
+        return web.json_response({
+            "video_id": video_id,
+            "comment": editable_comment(note),
+            "tags": note["tags"] if note else [],
+            "updated_at": note["updated_at"] if note else None,
+        })
+
+    async def set_note(self, request: web.Request) -> web.Response:
+        if self.edit_note is None:
+            return _error(503, "правка заметок не подключена")
+        body = await _body(request)
+        video_id = request.match_info["video_id"]
+        if not links.is_video_id(video_id):
+            raise ValueError(f"не похоже на id ролика: {video_id!r}")
+        note = await self.edit_note(video_id, str(body.get("comment") or ""))
+        return web.json_response({
+            "video_id": video_id,
+            "comment": editable_comment(note),
+            "tags": note["tags"] if note else [],
+            "updated_at": note["updated_at"] if note else None,
+        })
 
     async def cache_delete(self, request: web.Request) -> web.Response:
         item = self.feed.request_cache_delete(request.match_info["video_id"])
         if item is None:
             raise NotFound("на ПК этого ролика нет")
-        return web.json_response(item)
+        return web.json_response(self._one(item))
 
     async def get_cache(self, _request: web.Request) -> web.Response:
-        body = {"items": self.feed.cached_items(), **self.feed.cache_summary()}
+        body = {"items": self._with_archive(self.feed.cached_items()),
+                **self.feed.cache_summary()}
         if self.pc_status is not None:
             body["pc"] = self.pc_status()
         return web.json_response(body)
 
     async def get_history(self, request: web.Request) -> web.Response:
         limit = int(_number(request.query.get("limit", 100), "limit"))
-        return web.json_response({"items": self.feed.history(limit)})
+        return web.json_response({"items": self._with_archive(self.feed.history(limit))})
 
     async def get_meta(self, _request: web.Request) -> web.Response:
         return web.json_response(self.meta)
+
+    async def get_archive(self, request: web.Request) -> web.Response:
+        if self.overview is None:
+            return _error(503, "архив не подключён")
+        limit = max(1, min(int(_number(request.query.get("limit", 100), "limit")), 500))
+        return web.json_response(self.overview(limit))
+
+    async def start_backup(self, _request: web.Request) -> web.Response:
+        if self.backup is None:
+            return _error(503, "архив не подключён")
+        return web.json_response(self.backup())
 
     # --- «Посмотреть когда-нибудь» -------------------------------------
 
@@ -290,14 +379,15 @@ class AppApi:
         }
 
     async def get_someday(self, _request: web.Request) -> web.Response:
-        items = self.feed.someday()
+        items = self._with_archive(self.feed.someday())
         return web.json_response({"items": items, "count": len(items)})
 
     async def add_someday(self, request: web.Request) -> web.Response:
         body = await _body(request)
         video_id = str(body.get("video_id") or "") or (
             links.video_id(str(body.get("url") or "")) or "")
-        return web.json_response(self.feed.to_someday(video_id, **self._video_fields(body)))
+        return web.json_response(
+            self._one(self.feed.to_someday(video_id, **self._video_fields(body))))
 
     # --- теги ------------------------------------------------------------
 
@@ -337,12 +427,13 @@ class AppApi:
     async def delete_tag(self, request: web.Request) -> web.Response:
         db = self._registry()
         try:
-            db.delete_tag(tagmod.normalize(request.match_info["tag"]))
+            videos = db.delete_tag(tagmod.normalize(request.match_info["tag"]),
+                                   force=_flag(request.query.get("force"), False))
         except LookupError as exc:
             raise NotFound(str(exc)) from None
         except ValueError as exc:
             return _error(409, str(exc))
-        return web.json_response({"ok": True})
+        return web.json_response({"ok": True, "videos": videos})
 
     # --- подписки -----------------------------------------------------
 
