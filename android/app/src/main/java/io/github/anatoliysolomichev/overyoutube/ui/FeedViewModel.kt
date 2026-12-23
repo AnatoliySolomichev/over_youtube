@@ -324,6 +324,39 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** «Повторить» на экране «Архив»: что не скачалось — снова в очередь ПК,
+     *  тем же заданием; заметки не трогаются. */
+    fun retryArchive(videoIds: List<String>) {
+        val ids = videoIds.distinct()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            var retried = 0
+            var failure: String? = null
+            for (id in ids) {
+                try {
+                    if (Api.feed.retryArchive(id).retried) retried++
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    // 404 на «Повторить» отвечает только сервер старше 0.9: такого
+                    // запроса он ещё не знает.
+                    failure = if (e is retrofit2.HttpException && e.code() == 404) {
+                        "Сервер ещё не умеет «Повторить» — его надо обновить"
+                    } else {
+                        Api.describe(e)
+                    }
+                }
+            }
+            val local = AppSettings.serverless.value
+            _events.emit(Event.Message(when {
+                failure != null && retried == 0 -> failure
+                retried == 0 -> "Повторять нечего — уже ждёт ПК или скачано"
+                else -> (if (retried == 1) "Снова в очереди" else "Снова в очереди: $retried") +
+                    (if (local) " — уйдёт на ПК, когда будешь дома" else " — ПК возьмёт в ближайшую минуту, если включён")
+            }))
+            loadArchive()
+        }
+    }
+
     /** «Перенести на диск»: ПК сделает это при ближайшей связи. */
     fun backup() {
         viewModelScope.launch {

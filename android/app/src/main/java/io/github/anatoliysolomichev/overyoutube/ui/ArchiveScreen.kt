@@ -26,6 +26,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +53,7 @@ import kotlinx.coroutines.launch
  * что о нём записано) или слова из названия, заметки, тегов. Дальше — сам ПК:
  * на связи ли, сколько занято, подключён ли внешний диск, и «Перенести на
  * диск». Раньше это писал Telegram-бот. Нажатие на ролик — его заметка.
+ * Не скачавшееся — «Повторить» (и «Повторить все»): снова в очередь ПК.
  *
  * initialQuery — ссылка, пришедшая через «Поделиться» → «Найти в архиве».
  */
@@ -113,6 +115,12 @@ fun ArchiveScreen(vm: FeedViewModel, onBack: () -> Unit, initialQuery: String? =
             val searching = query.isNotBlank()
             // Ответ сервера — на этот ли запрос? Иначе ждём, прежнее не показываем.
             val current = overview.query == query.trim().ifEmpty { null }
+            // Повторять имеет смысл только последнее задание ролика (список —
+            // сперва свежие): ролик, отправленный в архив заново, уже в работе.
+            val retryable = overview.tasks.distinctBy { it.videoId }
+                .filter { it.videoId != null && it.status in RETRYABLE }
+            val retryIds = retryable.mapNotNull { it.videoId }
+            val retryTaskIds = retryable.mapTo(HashSet()) { it.id }
             LazyColumn(Modifier.fillMaxSize()) {
                 item(key = "search") {
                     OutlinedTextField(
@@ -148,7 +156,26 @@ fun ArchiveScreen(vm: FeedViewModel, onBack: () -> Unit, initialQuery: String? =
                     }
                 } else {
                     item(key = "pc") { PcCard(overview, onBackup = { vm.backup() }) }
-                    items(overview.notices, key = { "notice-" + it.id }) { NoticeRow(it) }
+                    if (current && retryIds.size > 1) {
+                        item(key = "retry-all") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "Не скачалось: ${retryIds.size}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(onClick = { vm.retryArchive(retryIds) }) { Text("Повторить все") }
+                            }
+                        }
+                    }
+                    items(overview.notices, key = { "notice-" + it.id }) { notice ->
+                        val id = notice.videoId?.takeIf { notice.kind == "failed" && it in retryIds }
+                        NoticeRow(notice, onRetry = id?.let { { vm.retryArchive(listOf(it)) } })
+                    }
                 }
                 if (!searching && current && overview.tasks.isEmpty()) {
                     item(key = "empty") {
@@ -162,7 +189,12 @@ fun ArchiveScreen(vm: FeedViewModel, onBack: () -> Unit, initialQuery: String? =
                     }
                 }
                 items(if (current) overview.tasks else emptyList(), key = { "task-" + it.id }) { task ->
-                    TaskRow(task, onClick = task.videoId?.let { { noteFor = task.asItem(); vm.prepareArchive() } })
+                    TaskRow(
+                        task,
+                        onClick = task.videoId?.let { { noteFor = task.asItem(); vm.prepareArchive() } },
+                        onRetry = task.videoId?.takeIf { task.id in retryTaskIds }
+                            ?.let { id -> { vm.retryArchive(listOf(id)) } },
+                    )
                 }
             }
         }
@@ -170,6 +202,9 @@ fun ArchiveScreen(vm: FeedViewModel, onBack: () -> Unit, initialQuery: String? =
 
     noteFor?.let { item -> ArchiveDialogFor(vm, item) { noteFor = null } }
 }
+
+/** Что можно повторить: не скачалось или пропущено. */
+private val RETRYABLE = setOf("failed", "skipped")
 
 /** Задание как ролик — для диалога заметки. */
 private fun ArchiveTask.asItem() = FeedItem(
@@ -229,27 +264,34 @@ private fun PcCard(overview: ArchiveOverview, onBackup: () -> Unit) {
     }
 }
 
+/** Красная плашка «Не скачалось …»; onRetry — с кнопкой «Повторить». */
 @Composable
-private fun NoticeRow(notice: Notice) {
+private fun NoticeRow(notice: Notice, onRetry: (() -> Unit)? = null) {
     Surface(
         color = MaterialTheme.colorScheme.errorContainer,
         shape = MaterialTheme.shapes.medium,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
     ) {
-        Column(Modifier.padding(12.dp)) {
+        Column(Modifier.padding(start = 12.dp, top = 12.dp, end = 12.dp, bottom = if (onRetry != null) 4.dp else 12.dp)) {
             Text(notice.text, style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onErrorContainer)
-            relativeTime(notice.at).takeIf { it.isNotEmpty() }?.let {
-                Text(it, style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    relativeTime(notice.at),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.weight(1f),
+                )
+                if (onRetry != null) TextButton(onClick = onRetry) { Text("Повторить") }
             }
         }
     }
 }
 
-/** Ролик в архиве: что с ним на ПК, заметка с тегами. */
+/** Ролик в архиве: что с ним на ПК, заметка с тегами. onRetry — не скачался:
+ *  кнопка «Повторить». */
 @Composable
-private fun TaskRow(task: ArchiveTask, onClick: (() -> Unit)?) {
+private fun TaskRow(task: ArchiveTask, onClick: (() -> Unit)?, onRetry: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     Column(
         Modifier.fillMaxWidth()
@@ -280,7 +322,9 @@ private fun TaskRow(task: ArchiveTask, onClick: (() -> Unit)?) {
                 listOfNotNull(status, quality).joinToString(" · "),
                 style = MaterialTheme.typography.labelMedium,
                 color = if (task.status == "failed") colors.error else colors.primary,
+                modifier = Modifier.weight(1f),
             )
+            if (onRetry != null) TextButton(onClick = onRetry) { Text("Повторить") }
         }
         if (task.comment.isNotEmpty()) {
             Text(task.comment, style = MaterialTheme.typography.bodySmall, maxLines = 3,

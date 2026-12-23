@@ -9,6 +9,7 @@ import io.github.anatoliysolomichev.overyoutube.data.AddBody
 import io.github.anatoliysolomichev.overyoutube.data.ArchiveBody
 import io.github.anatoliysolomichev.overyoutube.data.ArchiveOverview
 import io.github.anatoliysolomichev.overyoutube.data.ArchiveTask
+import io.github.anatoliysolomichev.overyoutube.data.RetryResponse
 import io.github.anatoliysolomichev.overyoutube.data.BackupResponse
 import io.github.anatoliysolomichev.overyoutube.data.CacheResponse
 import io.github.anatoliysolomichev.overyoutube.data.Channel
@@ -609,6 +610,18 @@ object LocalHub : FeedApi {
         return require(videoId)
     }
 
+    /** «Повторить» на экране «Архив»: не скачавшееся — снова к отправке на ПК.
+     *  Заметка не трогается: ПК получит ту же, с прежним временем правки. */
+    fun retryNow(videoId: String): RetryResponse {
+        val existing = task(videoId)
+        if (existing == null || (existing.status != "failed" && existing.status != "skipped")) {
+            return RetryResponse(retried = false)
+        }
+        write("UPDATE tasks SET status = 'queued', error = NULL, finished_at = NULL WHERE video_id = ?", videoId)
+        PcAgent.syncSoon()
+        return RetryResponse(retried = true)
+    }
+
     private fun archiveTasks(): List<ArchiveTask> = query(
         "SELECT t.rowid AS id, t.*, f.title AS feed_title, f.channel_title AS feed_channel, " +
             "f.duration AS duration, n.text AS comment FROM tasks t " +
@@ -868,6 +881,8 @@ object LocalHub : FeedApi {
         RefreshResponse(started = LocalRefresher.start(all == 1))
 
     override suspend fun archive(videoId: String, body: ArchiveBody): FeedItem = io { archiveNow(videoId, body) }
+
+    override suspend fun retryArchive(videoId: String): RetryResponse = io { retryNow(videoId) }
 
     override suspend fun note(videoId: String): Note = io { noteNow(videoId) }
 

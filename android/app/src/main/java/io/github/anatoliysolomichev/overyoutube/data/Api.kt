@@ -159,6 +159,10 @@ data class ArchiveOverview(
     @SerialName("warn_at_percent") val warnAtPercent: Double = 70.0,
 )
 
+/** «Повторить»: retried = false — повторять нечего (ждёт ПК, качается, скачан). */
+@Serializable
+data class RetryResponse(val retried: Boolean = false)
+
 @Serializable
 data class BackupResponse(
     val queued: Boolean = false,
@@ -304,6 +308,10 @@ interface FeedApi {
 
     @POST("api/feed/{id}/archive")
     suspend fun archive(@Path("id") videoId: String, @Body body: ArchiveBody): FeedItem
+
+    /** Не скачалось — снова в очередь ПК, тем же заданием; заметка не трогается. */
+    @POST("api/feed/{id}/archive/retry")
+    suspend fun retryArchive(@Path("id") videoId: String): RetryResponse
 
     @GET("api/feed/{id}/note")
     suspend fun note(@Path("id") videoId: String): Note
