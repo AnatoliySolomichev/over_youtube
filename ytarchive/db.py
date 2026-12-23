@@ -713,6 +713,22 @@ class Database:
             (video_id,),
         ).fetchone()
 
+    def retry_task(self, video_id: str) -> bool:
+        """«Повторить» из приложения: последнее задание ролика, если оно не
+        скачалось, — снова в очередь, тем же заданием: в списке архива не
+        появляется второй строки, заметка не трогается. False — повторять
+        нечего: ждёт ПК, качается или уже скачано."""
+        last = self.archive_task(video_id)
+        if last is None or last["status"] not in ("failed", "skipped"):
+            return False
+        self.conn.execute(
+            "UPDATE queue SET status = 'pending', error = NULL, started_at = NULL, "
+            "finished_at = NULL WHERE id = ?",
+            (last["id"],),
+        )
+        self.conn.commit()
+        return True
+
     def recent_tasks(self, limit: int = 100) -> list[sqlite3.Row]:
         """Задания архива, сперва свежие: со скачанным названием и размером,
         если ПК уже отчитался, и с текстом заметки."""

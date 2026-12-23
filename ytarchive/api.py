@@ -12,6 +12,8 @@
     POST   /api/feed/{id}/position       {position, duration}
     POST   /api/feed/{id}/move           {} — в самый верх, {up: N}, {above: id}
     POST   /api/feed/{id}/archive        {comment, profile} — в архив; из ленты не уходит
+    POST   /api/feed/{id}/archive/retry  не скачавшееся — снова в очередь ПК, тем же
+                                         заданием; заметка не трогается → {retried}
     GET    /api/feed/{id}/note           заметка: текст с #тегами для правки
     POST   /api/feed/{id}/note           {comment} — поправить; правка доедет до notes.md
     POST   /api/feed/{id}/cache/delete   стереть копию с домашнего ПК
@@ -154,6 +156,7 @@ class AppApi:
             web.post("/api/feed/{video_id}/position", g(self.set_position)),
             web.post("/api/feed/{video_id}/move", g(self.move)),
             web.post("/api/feed/{video_id}/archive", g(self.to_archive)),
+            web.post("/api/feed/{video_id}/archive/retry", g(self.retry_archive)),
             web.get("/api/feed/{video_id}/note", g(self.get_note)),
             web.post("/api/feed/{video_id}/note", g(self.set_note)),
             web.post("/api/feed/{video_id}/cache/delete", g(self.cache_delete)),
@@ -307,6 +310,14 @@ class AppApi:
             None if profile is None else str(profile),
         )
         return web.json_response(self._one(item))
+
+    async def retry_archive(self, request: web.Request) -> web.Response:
+        """«Повторить» на экране «Архив»: ролик, который не скачался, — снова
+        в очередь ПК. retried = false — повторять нечего (ждёт, качается,
+        уже скачан)."""
+        db = self._registry()
+        video_id = request.match_info["video_id"]
+        return web.json_response({"video_id": video_id, "retried": db.retry_task(video_id)})
 
     async def get_note(self, request: web.Request) -> web.Response:
         db = self._registry()

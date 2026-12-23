@@ -252,6 +252,30 @@ class ApiTest(AioHTTPTestCase):
         resp = await self.client.post(f"/api/feed/{vid(9)}/archive", headers=AUTH, json={})
         self.assertEqual(resp.status, 404)                    # без названия — не заводим
 
+    async def test_retry_failed_archive_task(self):
+        url = f"https://www.youtube.com/watch?v={vid(3)}"
+        task_id = self.db.enqueue(url, profile="audio", video_id=vid(3))
+        self.db.save_note(vid(3), text="заметка", raw="заметка #тег", tag_list=["тег"])
+        note_before = self.db.get_note(vid(3))["updated_at"]
+        self.db.mark(task_id, "running")
+        self.db.mark(task_id, "failed", "This content is not available on this country domain")
+
+        resp = await self.client.post(f"/api/feed/{vid(3)}/archive/retry", headers=AUTH)
+        self.assertEqual(await resp.json(), {"video_id": vid(3), "retried": True})
+        task = self.db.archive_task(vid(3))
+        # То же задание, а не новое: в списке «Архива» не будет второй строки.
+        self.assertEqual((task["id"], task["status"], task["error"], task["profile"]),
+                         (task_id, "pending", None, "audio"))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM queue").fetchone()[0], 1)
+        # Заметку не трогали: notes.md на ПК не перепишется.
+        self.assertEqual(self.db.get_note(vid(3))["updated_at"], note_before)
+
+        # Ждёт ПК — повторять нечего; так же и с неизвестным роликом.
+        resp = await self.client.post(f"/api/feed/{vid(3)}/archive/retry", headers=AUTH)
+        self.assertFalse((await resp.json())["retried"])
+        resp = await self.client.post(f"/api/feed/{vid(9)}/archive/retry", headers=AUTH)
+        self.assertFalse((await resp.json())["retried"])
+
     async def test_tags(self):
         resp = await self.client.post("/api/tags", headers=AUTH, json={
             "text": "#Наука #война #война #конспирология #конспирология_теория_заговора #лож"})
