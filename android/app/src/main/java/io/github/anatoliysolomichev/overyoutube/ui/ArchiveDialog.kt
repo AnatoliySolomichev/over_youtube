@@ -1,5 +1,6 @@
 package io.github.anatoliysolomichev.overyoutube.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,6 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -21,6 +23,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -62,7 +65,8 @@ fun ArchiveDialogFor(vm: FeedViewModel, item: FeedItem, onDone: () -> Unit) {
 /**
  * Комментарий с #тегами и качество. Ролик уходит в очередь ПК, на ПК он ляжет
  * в архив вместе с транскриптами и заметкой. Теги подсказываются из реестра:
- * набираешь «#кон» — под полем «#конспирология», «#конституция»…
+ * набираешь «кон» — под полем «#конспирология», «#конституция»… Решётка нужна
+ * только новому тегу (см. TagSuggest.kt).
  *
  * Ролик уже в архиве (item.inArchive) — это правка заметки: без качества,
  * с уже написанным текстом (loadNote). Правка догонит ролик и на ПК.
@@ -84,12 +88,14 @@ fun ArchiveDialog(
     var profile by rememberSaveable { mutableStateOf(item.archiveProfile ?: defaultProfile) }
     var loaded by rememberSaveable { mutableStateOf(loadNote == null) }
     var loadError by remember { mutableStateOf<String?>(null) }
-    val suggestions = suggestTags(comment.text, knownTags)
+    val hints = remember(comment.text, comment.selection, knownTags) { tagHints(comment, knownTags) }
 
     LaunchedEffect(Unit) {
         if (loaded || loadNote == null) return@LaunchedEffect
         try {
-            val text = loadNote()
+            // Пробел в конце: последнее слово дописано, а не набирается. При
+            // сохранении он отрезается.
+            val text = loadNote().let { if (it.isBlank()) "" else it.trimEnd() + " " }
             comment = TextFieldValue(text, TextRange(text.length))
             loaded = true
         } catch (e: Exception) {
@@ -129,24 +135,12 @@ fun ArchiveDialog(
                 OutlinedTextField(
                     value = comment,
                     onValueChange = { comment = it },
-                    label = { Text("Комментарий и #теги") },
+                    label = { Text("Комментарий и теги") },
                     minLines = 3,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (suggestions.isNotEmpty()) {
-                    Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        for (tag in suggestions) {
-                            AssistChip(
-                                onClick = { comment = insertTag(comment.text, tag) },
-                                label = { Text("#$tag") },
-                            )
-                        }
-                    }
-                }
+                if (hints.isNotEmpty()) TagRow(hints) { tag -> comment = insertTag(comment, tag) }
                 if (!editing) {
                     Spacer(Modifier.height(8.dp))
                     Row(
@@ -184,44 +178,28 @@ fun ArchiveDialog(
     )
 }
 
-private val TAG_IN_TEXT = Regex("""#([^\s#]+)""")
-
-/** Тег, который сейчас набирается: «…#кон» в конце текста → «кон»; «#» → «». */
-internal fun typingTag(text: String): String? {
-    val hash = text.lastIndexOf('#')
-    if (hash < 0) return null
-    val tail = text.substring(hash + 1)
-    if (tail.any { it.isWhitespace() }) return null
-    if (hash > 0 && text[hash - 1].isLetterOrDigit()) return null   // «C#» — не тег
-    return tail.lowercase()
-}
-
-/**
- * Подсказки: набирается тег — подходящие по началу, потом по середине; не
- * набирается — самые частые. Уже стоящие в тексте не предлагаются.
- */
-internal fun suggestTags(text: String, known: List<TagInfo>, limit: Int = 12): List<String> {
-    val present = TAG_IN_TEXT.findAll(text).map { it.groupValues[1].lowercase() }.toSet()
-    val typing = typingTag(text)
-    val pool = known.filter { it.tag !in present || it.tag == typing }
-    return when {
-        typing == null -> pool.filter { it.uses > 0 }.take(limit).map { it.tag }
-        typing.isEmpty() -> pool.take(limit).map { it.tag }
-        else -> {
-            val starts = pool.filter { it.tag.startsWith(typing) && it.tag != typing }
-            val contains = pool.filter { !it.tag.startsWith(typing) && typing in it.tag }
-            (starts + contains).take(limit).map { it.tag }
+/** Теги под полем: подошедшие к написанному — первыми и обведены ярче. Не
+ *  закрашены: закрашенное здесь — выбранное, а тег ещё не поставлен. */
+@Composable
+private fun TagRow(hints: List<TagHint>, onPick: (String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val scroll = rememberScrollState()
+    // Ряд могли прокрутить: подошедшие стоят в начале, их должно быть видно.
+    val fitting = hints.filter { it.fits }.map { it.tag }
+    LaunchedEffect(fitting) { if (fitting.isNotEmpty()) scroll.scrollTo(0) }
+    Row(Modifier.horizontalScroll(scroll), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (hint in hints) key(hint.tag) {
+            AssistChip(
+                onClick = { onPick(hint.tag) },
+                label = { Text("#${hint.tag}") },
+                colors = AssistChipDefaults.assistChipColors(
+                    labelColor = if (hint.fits) colors.primary else colors.onSurface,
+                ),
+                border = if (hint.fits) BorderStroke(2.dp, colors.primary)
+                else AssistChipDefaults.assistChipBorder(enabled = true),
+            )
         }
     }
-}
-
-/** Вставляет тег: дописывает набираемый или добавляет в конец. Курсор — после. */
-internal fun insertTag(text: String, tag: String): TextFieldValue {
-    val typing = typingTag(text)
-    val base = if (typing != null) text.substring(0, text.lastIndexOf('#')) else
-        text + if (text.isEmpty() || text.last().isWhitespace()) "" else " "
-    val result = "$base#$tag "
-    return TextFieldValue(result, TextRange(result.length))
 }
 
 internal fun profileLabel(profile: String): String = when (profile) {

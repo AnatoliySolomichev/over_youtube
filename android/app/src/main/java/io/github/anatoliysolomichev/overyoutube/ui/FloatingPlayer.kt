@@ -222,17 +222,18 @@ fun FloatingPlayer(state: PlayerController.State, onOpen: () -> Unit) {
                     if (state.loading) {
                         LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth())
                     }
+                    if (state.waiting && !state.isPlaying) {
+                        WaitingNote("Нет связи — жду", Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp))
+                    }
                 }
                 Row(
                     Modifier.fillMaxWidth().height(44.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = {
-                        PlayerController.player?.let { if (it.isPlaying) it.pause() else it.play() }
-                    }) {
+                    IconButton(onClick = { PlayerController.togglePlay() }) {
                         Icon(
-                            if (state.isPlaying) Icons.Pause else Icons.Play,
-                            contentDescription = if (state.isPlaying) "Пауза" else "Играть",
+                            if (state.wantsPlay) Icons.Pause else Icons.Play,
+                            contentDescription = if (state.wantsPlay) "Пауза" else "Играть",
                             modifier = Modifier.size(22.dp),
                         )
                     }
@@ -271,6 +272,9 @@ fun PipVideo(state: PlayerController.State) {
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxSize(),
             )
+        }
+        if (state.waiting && !state.isPlaying) {
+            WaitingNote("Нет связи — жду", Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp))
         }
     }
 }

@@ -2,7 +2,10 @@ package io.github.anatoliysolomichev.overyoutube.player
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.net.Uri
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -14,6 +17,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
 import io.github.anatoliysolomichev.overyoutube.AppSettings
@@ -63,6 +67,10 @@ import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
  * к YouTube и без его проверки «не робот»; иначе — с YouTube. Не вышло —
  * тот же ролик следующим способом, с того же места.
  *
+ * Пропала связь — ролик ни при чём: плеер стоит на месте, ждёт её и
+ * продолжает (awaitRetry, Recovery.kt), к следующему не переходит. Так можно
+ * ходить по дому от одного Wi-Fi к другому.
+ *
  * Рекламу, вшитую в видео, пропускает по разметке SponsorBlock.
  *
  * Качество с YouTube — из настроек (720p), для одного ролика его меняют
@@ -79,15 +87,31 @@ import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 object PlayerController {
     private const val TAG = "Player"
     private const val REPORT_EVERY_MS = 15_000L
+    /** Сколько ждать связь; дальше ролик встаёт на паузу на том же месте. */
+    private const val PATIENCE_MS = 10 * 60_000L
+    /** Столько проиграл подряд — связь наладилась, прежние обрывы не в счёт. */
+    private const val STEADY_MS = 5_000L
+    /** Новой сети нужна секунда, чтобы заработать. */
+    private const val SETTLE_MS = 700L
+    /** Сколько раз подряд ролику оборваться с ПК, чтобы взять его с YouTube. */
+    private const val PC_TRIES = 2
+    /** Сколько раз пробовать подготовить следующий ролик заранее. */
+    private const val AHEAD_TRIES = 10
+    /** Играет чужой звук — как часто проверять, не кончился ли. */
+    private const val OTHER_SOUND_MS = 5_000L
 
     data class State(
         val current: FeedItem? = null,
         /** Что дальше — выше по ленте. */
         val upNext: List<FeedItem> = emptyList(),
         val loading: Boolean = false,
-        /** Последняя неудача — ролик пропущен или не открылся. */
+        /** Связь пропала: ролик стоит на своём месте и ждёт её. */
+        val waiting: Boolean = false,
+        /** Последняя неудача — ролик не открылся или встал без связи. */
         val error: String? = null,
         val isPlaying: Boolean = false,
+        /** Играет или заиграет, как только догрузится: на кнопке — «пауза». */
+        val wantsPlay: Boolean = false,
         val speed: Float = 1f,
         /** Таймер сна: когда остановиться (мс от эпохи) или «в конце ролика». */
         val sleepAt: Long? = null,
@@ -141,7 +165,8 @@ object PlayerController {
     private var index = 0
     private val inPlayer = mutableSetOf<String>()
     private val marked = mutableSetOf<String>()
-    private val retried = mutableSetOf<String>()
+    /** Каким роликам брали свежие ссылки взамен отвергнутых. */
+    private val refreshes = mutableMapOf<String, Refresh>()
     /** Откуда взят каждый ролик в плеере, и какие способы у ролика не сработали. */
     private val sourceOf = mutableMapOf<String, Source>()
     private val failedSources = mutableMapOf<String, MutableSet<Source>>()
@@ -152,7 +177,7 @@ object PlayerController {
     private val allowed = mutableSetOf<String>()
     /** Потоки роликов с YouTube: сменить качество и снова подготовить
      *  следующий ролик можно, не спрашивая YouTube заново. */
-    private val resolved = LinkedHashMap<String, Playable>()
+    private val resolved = LinkedHashMap<String, Links>()
     /** Качество, выбранное в плеере, — для одного ролика. */
     private val qualityFor = mutableMapOf<String, Int>()
     /** Какое качество у ролика сейчас и какие ещё есть у YouTube. */
@@ -168,17 +193,43 @@ object PlayerController {
     private var prefetching: String? = null
     private var reportJob: Job? = null
     private var sleepJob: Job? = null
+    /** Сколько попыток подряд сорвалось без связи и когда это началось. */
+    private var tries = 0
+    private var stuckSince = 0L
+    /** Какой была сеть (NetworkWatch.changes) при последней попытке. */
+    private var triedOn = 0
+    /** Что уже показано уведомлению: какой ролик готовится и занят ли плеер. */
+    private var sessionSaw: Pair<String?, Boolean>? = null
     /** Сколько окон с видео сейчас на экране и видно ли приложение вообще. */
     private var surfaces = 0
     private var foreground = false
     private var videoJob: Job? = null
 
     private val prefs by lazy { app.getSharedPreferences("player", Context.MODE_PRIVATE) }
+    private val audio by lazy { app.getSystemService(AudioManager::class.java) }
+
+    /** Экран погашен, а ролик готовится или ждёт связь: ExoPlayer процессор в
+     *  это время не держит, и ожидание замерло бы вместе с ним. */
+    private val awake by lazy {
+        app.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "overyoutube:waiting")
+            .apply { setReferenceCounted(false) }
+    }
+
+    /** Чего ExoPlayer сам не знает — для уведомления, наушников и экранов. */
+    private val sessionHost = object : SessionPlayer.Host {
+        override val busy get() = _state.value.loading || _state.value.waiting
+        override val pending get() = pending()
+        override fun resumeMs(item: FeedItem) = PlayerController.resumeMs(item)
+        override fun onNext() = skip()
+        override fun onPlay(play: Boolean) = resume(play)
+    }
 
     fun ensurePlayer(context: Context): ExoPlayer {
         player?.let { return it }
         app = context.applicationContext
         AppSettings.load(app)
+        NetworkWatch.start(app)
         val exo = ExoPlayer.Builder(app)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -197,7 +248,7 @@ object PlayerController {
         exo.setPlaybackSpeed(prefs.getFloat("speed", 1f))
         exo.addListener(listener)
         player = exo
-        sessionPlayer = SessionPlayer(exo) { skip() }
+        sessionPlayer = SessionPlayer(exo, sessionHost)
         _state.update { it.copy(speed = exo.playbackParameters.speed) }
         updateVideo()
         return exo
@@ -215,19 +266,22 @@ object PlayerController {
         // Снова в ленте (вернули из истории) — снова можно отметить.
         marked.removeAll(items.mapTo(HashSet()) { it.videoId })
         inPlayer.clear()
-        retried.clear()
+        refreshes.clear()
         failedSources.clear()
+        // Сразу «готовится»: уведомление не должно мигнуть остановленным плеером.
+        _state.update { it.copy(error = null, loading = true, waiting = false) }
         exo.stop()
         exo.clearMediaItems()
-        _state.update { it.copy(error = null) }
-        load(index)
+        load(index, play = true)
     }
 
     /** Следующий по ленте; текущий не отмечается. */
     fun next() {
         val exo = player ?: return
         reportPosition()
-        if (exo.hasNextMediaItem()) exo.seekToNextMediaItem() else jumpTo(index + 1)
+        // Плеер стоит без связи — перемотка на следующий его бы не запустила.
+        val ready = exo.hasNextMediaItem() && exo.playbackState != Player.STATE_IDLE
+        if (ready) exo.seekToNextMediaItem() else jumpTo(index + 1)
     }
 
     fun jumpTo(i: Int) {
@@ -235,7 +289,9 @@ object PlayerController {
         reportPosition()
         index = i
         inPlayer.clear()
-        load(index)
+        // Выбрали другой ролик — что было с прежним, уже не важно.
+        _state.update { it.copy(error = null) }
+        load(index, play = true)
     }
 
     fun jumpTo(item: FeedItem) = jumpTo(queue.indexOfFirst { it.videoId == item.videoId })
@@ -308,27 +364,54 @@ object PlayerController {
         loadJob?.cancel()
         prefetchJob?.cancel()
         setSleepTimer(null)
-        player?.run { stop(); clearMediaItems() }
         queue = emptyList()
         inPlayer.clear()
+        player?.run { stop(); clearMediaItems() }
         _state.update { State(speed = it.speed) }
+        publish()
         if (::app.isInitialized) app.stopService(Intent(app, PlaybackService::class.java))
     }
 
     /** PlaybackService уничтожается — плеер больше не нужен. */
     fun release() {
         reportPosition()
+        loadJob?.cancel()
+        prefetchJob?.cancel()
         sleepJob?.cancel()
         videoJob?.cancel()
+        if (player != null && awake.isHeld) awake.release()
         player?.run { removeListener(listener); release() }
         player = null
         sessionPlayer = null
+        sessionSaw = null
         queue = emptyList()
         inPlayer.clear()
         _state.update { State(speed = it.speed) }
     }
 
-    // --- скорость, таймер сна, видео в фоне -------------------------------
+    // --- пауза, скорость, таймер сна, видео в фоне --------------------------
+
+    /** Кнопка ▶/❚❚ на экране. Пауза работает и пока ролик догружается или
+     *  ждёт связь. */
+    fun togglePlay() {
+        if (_state.value.wantsPlay) player?.pause() else resume()
+    }
+
+    /** ▶ — с экрана, из шторки, с наушников. Ролик встал без связи — пробуем
+     *  сразу, с того же места. play = false — только подготовить. */
+    fun resume(play: Boolean = true) {
+        val exo = player ?: return
+        val item = queue.getOrNull(index) ?: return
+        if (play) exo.play()
+        if (play && exo.playbackState == Player.STATE_ENDED) exo.seekToDefaultPosition()
+        if (exo.playbackState != Player.STATE_IDLE) return
+        // Готовится — заиграет сам, а ждёт связь — ждать следующей попытки незачем.
+        if (loadJob?.isActive == true && !_state.value.waiting) return
+        tries = 0
+        _state.update { it.copy(error = null) }
+        loadJob?.cancel()
+        loadJob = scope.launch { again(item) }
+    }
 
     fun setSpeed(speed: Float) {
         player?.setPlaybackSpeed(speed)
@@ -349,9 +432,7 @@ object PlayerController {
         if (kind == Source.PC || kind == Source.PHONE) {
             failedSources.getOrPut(item.videoId) { mutableSetOf() } += kind
         }
-        // Ролик ещё грузится — в плеере может стоять прежний: его место не берём.
-        val here = exo.currentMediaItem?.mediaId == item.videoId
-        load(index, keepPositionMs = exo.currentPosition.takeIf { here }, play = !here || exo.playWhenReady)
+        load(index, keepPosition = true)
     }
 
     private fun wantedQuality(videoId: String): Int = qualityFor[videoId] ?: AppSettings.playQuality.value
@@ -451,8 +532,9 @@ object PlayerController {
                 }
             }
             val wanted = wantedQuality(item.videoId)
+            val network = NetworkWatch.changes
             val playable = cachedPlayable(item.videoId)
-                ?: YouTube.resolve(item.videoId, maxHeight = wanted).also(::rememberPlayable)
+                ?: YouTube.resolve(item.videoId, maxHeight = wanted).also { rememberPlayable(it, network) }
             val video = YouTube.pickVideo(playable.videoStreams, wanted) ?: playable.video
             Built(
                 Sources.mediaSource(playable.copy(video = video), item.thumbnail.ifEmpty { null }),
@@ -472,14 +554,23 @@ object PlayerController {
         fetchSegments(item.videoId)
     }
 
+    /** Потоки ролика и сеть, в которой их взяли (NetworkWatch.changes). */
+    private class Links(val playable: Playable, val network: Int)
+
+    /** Прежние ссылки, если годятся: взяты недавно и в этой же сети. */
     private fun cachedPlayable(videoId: String): Playable? = synchronized(resolved) {
-        val p = resolved[videoId] ?: return null
-        if (fresh(p)) p else null.also { resolved -= videoId }
+        resolved[videoId]?.takeIf { it.network == NetworkWatch.changes && fresh(it.playable) }?.playable
     }
 
-    private fun rememberPlayable(p: Playable) = synchronized(resolved) {
+    /** Ещё могут играть: в другой сети — как повезёт, но проверить дешевле, чем
+     *  просить новые. */
+    private fun hasLinks(videoId: String): Boolean = synchronized(resolved) {
+        resolved[videoId]?.let { fresh(it.playable) } == true
+    }
+
+    private fun rememberPlayable(p: Playable, network: Int) = synchronized(resolved) {
         resolved -= p.videoId
-        resolved[p.videoId] = p
+        resolved[p.videoId] = Links(p, network)
         while (resolved.size > 8) resolved -= resolved.keys.first()
     }
 
@@ -526,37 +617,68 @@ object PlayerController {
         return if (item.position > 5 && item.position < duration - 10) (item.position * 1000).toLong() else 0
     }
 
-    /** play = false — подготовить и не запускать (сменили качество на паузе). */
-    private fun load(i: Int, keepPositionMs: Long? = null, play: Boolean = true) {
+    /**
+     * Готовит ролик i и ставит его в плеер. keepPosition — если в плеере он же,
+     * то с того же места. play — играть ли потом; дальше это помнит сам плеер:
+     * пауза, нажатая, пока ролик готовится, паузой и останется.
+     */
+    private fun load(
+        i: Int,
+        keepPosition: Boolean = false,
+        play: Boolean = player?.playWhenReady == true,
+    ) {
         val item = queue.getOrNull(i) ?: return
+        val exo = player ?: return
         loadJob?.cancel()
         prefetchJob?.cancel()
         prefetching = null
+        publish(loading = true, waiting = false)
         // Прежний ролик пропустили или выбрали другой — он замолкает сразу. Иначе,
         // не загрузись новый (YouTube просит доказать, что не робот), продолжал бы
         // играть пропущенный — уже удалённый из ленты.
-        player?.let { exo ->
-            if (exo.currentMediaItem?.mediaId != item.videoId) exo.stop()
+        if (exo.currentMediaItem?.mediaId != item.videoId) {
+            exo.stop()
+            tries = 0
         }
-        publish(loading = true)
-        loadJob = scope.launch {
+        exo.playWhenReady = play
+        loadJob = scope.launch { open(item, keepPosition) }
+    }
+
+    /** Источник ролика — и в плеер. Нет связи — ждёт её, а не идёт к следующему. */
+    private suspend fun open(item: FeedItem, keepPosition: Boolean) {
+        while (true) {
+            triedOn = NetworkWatch.changes
             val built = try {
                 buildSource(item)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                skip(item, e)
-                return@launch
+                // Сеть сменилась, пока спрашивали, — ответ мог прийти не весь.
+                val torn = NetworkWatch.changes != triedOn && !isBotCheck(e) && e !is ContentNotAvailableException
+                if (!connectionLost(e) && !torn) {
+                    skip(item, e)
+                    return
+                }
+                Log.w(TAG, "нет связи, жду с ${item.videoId}: ${e.message}")
+                if (!awaitRetry(item)) return
+                continue
             }
-            val exo = player ?: return@launch
-            noteSource(item, built)
-            exo.setMediaSource(built.source, keepPositionMs ?: resumeMs(item))
-            inPlayer.clear()
-            inPlayer += item.videoId
-            exo.prepare()
-            if (play) exo.play()
-            publish(loading = false)
-            prefetch()
+            start(item, built, keepPosition)
+            return
         }
+    }
+
+    private fun start(item: FeedItem, built: Built, keepPosition: Boolean) {
+        val exo = player ?: return
+        noteSource(item, built)
+        // Место берём сейчас, а не когда начали готовить: пока ждали связь, ролик
+        // могли перемотать, а при смене качества он ещё и играл.
+        val here = exo.currentMediaItem?.mediaId == item.videoId
+        exo.setMediaSource(built.source, if (keepPosition && here) exo.currentPosition else resumeMs(item))
+        inPlayer.clear()
+        inPlayer += item.videoId
+        exo.prepare()
+        publish(loading = false)
+        prefetch()
     }
 
     private fun prefetch() {
@@ -566,17 +688,11 @@ object PlayerController {
         prefetching = next.videoId
         prefetchJob = scope.launch {
             val built = try {
-                buildSource(next)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                // Не страшно: когда дойдёт очередь, попробуем ещё раз — и
-                // если опять не выйдет, ролик будет пропущен с объяснением.
-                Log.w(TAG, "заранее не подготовился ${next.videoId}: ${e.message}")
-                return@launch
+                buildAhead(next)
             } finally {
                 if (prefetching == next.videoId) prefetching = null
             }
-            if (queue.getOrNull(index + 1)?.videoId == next.videoId) {
+            if (built != null && queue.getOrNull(index + 1)?.videoId == next.videoId) {
                 noteSource(next, built)
                 player?.addMediaSource(built.source)
                 inPlayer += next.videoId
@@ -584,16 +700,115 @@ object PlayerController {
         }
     }
 
+    /** Следующий — заранее. Нет связи — ещё раз, когда она сменится, или погодя:
+     *  текущий ещё играет, спешить некуда. */
+    private suspend fun buildAhead(next: FeedItem): Built? {
+        for (attempt in 1..AHEAD_TRIES) {
+            val network = NetworkWatch.changes
+            try {
+                return buildSource(next)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // Не страшно: когда дойдёт очередь, попробуем ещё раз — и
+                // если опять не выйдет, ролик будет пропущен с объяснением.
+                Log.w(TAG, "заранее не подготовился ${next.videoId}: ${e.message}")
+                if (!connectionLost(e)) return null
+                if (NetworkWatch.awaitChange(network, timeoutMs = attempt * 15_000L)) delay(SETTLE_MS)
+            }
+        }
+        return null
+    }
+
+    // --- пропала связь ------------------------------------------------------
+
+    /** Ролик оборвался: дождаться связи и продолжить с того же места. */
+    private fun recover(item: FeedItem) {
+        loadJob?.cancel()
+        // Сразу, а не когда проснётся корутина: уведомление не успеет решить,
+        // что плеер встал насовсем.
+        publish(loading = false, waiting = player?.playWhenReady == true)
+        loadJob = scope.launch { if (awaitRetry(item)) again(item) }
+    }
+
+    /**
+     * Ждёт, чтобы попробовать снова: сменилась сеть — сразу, не сменилась — всё
+     * реже. false — больше не пробуем: ролик на паузе (поставили сами или вышло
+     * терпение), с того же места его продолжит ▶ (resume).
+     */
+    private suspend fun awaitRetry(item: FeedItem): Boolean {
+        if (tries == 0) stuckSince = SystemClock.elapsedRealtime()
+        fun tired() = SystemClock.elapsedRealtime() - stuckSince > PATIENCE_MS
+        val exo = player ?: return false
+        if (!exo.playWhenReady || tired()) {
+            park(item, tired())
+            return false
+        }
+        publish(waiting = true)
+        if (NetworkWatch.awaitChange(triedOn, retryDelayMs(tries++))) {
+            // Новой сети первая попытка может и не удаться — дальше снова часто.
+            tries = 1
+            delay(SETTLE_MS)
+        }
+        // Пока ждали, включили другой звук — не перебиваем его.
+        while (audio.isMusicActive && !exo.isPlaying) {
+            if (tired()) {
+                park(item, tired = true)
+                return false
+            }
+            delay(OTHER_SOUND_MS)
+        }
+        return true
+    }
+
+    /** Больше не ждём. Связи не было долго — пауза и объяснение: сам ролик через
+     *  час уже не включится. */
+    private fun park(item: FeedItem, tired: Boolean) {
+        tries = 0
+        publish(loading = false, waiting = false)
+        // Меняли качество, а ролик играет и без новой связи — пусть играет.
+        if (!tired || player?.playbackState != Player.STATE_IDLE) return
+        _state.update {
+            it.copy(error = "Связи нет уже ${PATIENCE_MS / 60_000} минут — «${item.title.orEmpty().take(60)}» " +
+                "на паузе. Появится — нажми ▶, продолжит с того же места")
+        }
+        player?.pause()
+    }
+
+    /** Ещё попытка на том же месте. Ссылки YouTube прежние: свежие возьмём, только
+     *  если сервер эти отвергнет. С ПК — заново выясняем, рядом ли он. */
+    private suspend fun again(item: FeedItem) {
+        val exo = player ?: return
+        triedOn = NetworkWatch.changes
+        val here = exo.currentMediaItem?.mediaId == item.videoId
+        if (here && sourceOf[item.videoId] == Source.YOUTUBE && hasLinks(item.videoId)) {
+            exo.prepare()
+        } else {
+            publish(loading = true)
+            open(item, keepPosition = true)
+        }
+    }
+
+    /** Играет без остановок — прежние обрывы забыты. */
+    private fun steady() {
+        tries = 0
+        val id = queue.getOrNull(index)?.videoId ?: return
+        refreshes[id]?.let { refreshes[id] = it.played() }
+    }
+
+    /** Ролик, который ещё готовится: в плеере пока прежний или пусто. */
+    private fun pending(): FeedItem? =
+        queue.getOrNull(index)?.takeIf { it.videoId != player?.currentMediaItem?.mediaId }
+
     /** Ролик не играется — говорим почему и идём дальше. */
     private fun skip(item: FeedItem, e: Exception) {
         val why = describe(e)
         Log.w(TAG, "не играется ${item.videoId}: $why", e)
-        _state.update { it.copy(error = "«${item.title.orEmpty().take(60)}»: $why") }
+        _state.update { it.copy(error = "Не открылся «${item.title.orEmpty().take(60)}»: $why") }
         // «Докажи, что не робот» — это про весь IP, а не про ролик: следующие
         // ролики с YouTube не откроются тоже, а каждая попытка только продлевает
         // запрет. Но то, что лежит на ПК, YouTube не нужно: дома идём к нему.
         if (isBotCheck(e)) {
-            publish(loading = false)
+            publish(loading = false, waiting = false)
             nextFromPc(item)
             return
         }
@@ -601,7 +816,7 @@ object PlayerController {
             index += 1
             load(index)
         } else {
-            publish(loading = false)
+            publish(loading = false, waiting = false)
         }
     }
 
@@ -618,7 +833,7 @@ object PlayerController {
             // Пока проверяли, могли выбрать другой ролик — тогда не вмешиваемся.
             if (!home || index != at || queue !== list) return@launch
             _state.update {
-                it.copy(error = "«${failed.title.orEmpty().take(60)}»: YouTube просит доказать, " +
+                it.copy(error = "Не открылся «${failed.title.orEmpty().take(60)}»: YouTube просит доказать, " +
                     "что ты не робот, — ролик остался в ленте. Пока играет то, что есть на ПК")
             }
             index = next
@@ -630,6 +845,9 @@ object PlayerController {
         e is SignInConfirmNotBotException || e is ReCaptchaException ||
             e.cause?.let(::isBotCheck) == true
 
+    private fun httpStatus(e: Throwable): Int? = generateSequence(e) { it.cause }.take(10)
+        .firstNotNullOfOrNull { (it as? HttpDataSource.InvalidResponseCodeException)?.responseCode }
+
     private fun describe(e: Throwable): String = when {
         e is NotPlayable -> e.message.orEmpty()
         isBotCheck(e) -> "YouTube временно просит доказать, что ты не робот (так бывает после " +
@@ -639,6 +857,8 @@ object PlayerController {
         e is PrivateContentException -> "ролик скрыт автором"
         e is ContentNotAvailableException -> "ролик недоступен: ${e.message?.take(80)}"
         e is IOException -> "нет связи с YouTube"
+        e is PlaybackException -> httpStatus(e)?.let { "YouTube не отдаёт видео (ответ $it)" }
+            ?: "плеер с ним не справился (${e.errorCodeName})"
         else -> e.message?.take(120) ?: e.javaClass.simpleName
     }
 
@@ -673,19 +893,36 @@ object PlayerController {
         }
     }
 
-    private fun publish(loading: Boolean = _state.value.loading) {
+    private fun publish(
+        loading: Boolean = _state.value.loading,
+        waiting: Boolean = _state.value.waiting,
+    ) {
         val current = queue.getOrNull(index)
+        val playback = player?.playbackState
+        val soon = loading || waiting || playback == Player.STATE_BUFFERING || playback == Player.STATE_READY
         _state.update {
             it.copy(
                 current = current,
                 upNext = queue.drop(index + 1).take(30),
                 loading = loading,
+                waiting = waiting,
                 isPlaying = player?.isPlaying == true,
+                wantsPlay = player?.playWhenReady == true && soon,
                 source = current?.let { c -> sourceOf[c.videoId] },
                 related = current?.let { c -> related[c.videoId] }.orEmpty(),
                 quality = current?.let { c -> qualityOf[c.videoId] },
                 qualities = current?.let { c -> qualitiesOf[c.videoId] }.orEmpty(),
             )
+        }
+        val exo = player ?: return
+        if (exo.playWhenReady && sessionHost.busy) awake.acquire(PATIENCE_MS + 60_000L)
+        else if (awake.isHeld) awake.release()
+        // ExoPlayer об этом не знает и сам не сообщит. Отдельным сообщением:
+        // publish зовут и посреди его событий.
+        val seen = pending()?.videoId to sessionHost.busy
+        if (seen != sessionSaw) {
+            sessionSaw = seen
+            scope.launch { (sessionPlayer as? SessionPlayer)?.refresh() }
         }
     }
 
@@ -699,17 +936,25 @@ object PlayerController {
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previous != null && previous.videoId != id) {
                 markWatched(previous)
             }
+            // Прежнему меняли качество, и он всё ещё ждёт связь, — вернувшись, она
+            // утащила бы плеер назад.
+            val moved = newIndex != index
+            if (moved) loadJob?.cancel()
             index = newIndex
             lastPosMs = -1
             if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                 resumeMs(queue[index]).takeIf { it > 0 }?.let { player?.seekTo(it) }
             }
-            publish()
+            if (moved) publish(loading = false, waiting = false) else publish()
             prefetch()
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState != Player.STATE_ENDED) return
+            if (playbackState != Player.STATE_ENDED) {
+                // Готов играть — связь, значит, вернулась.
+                publish(waiting = _state.value.waiting && playbackState != Player.STATE_READY)
+                return
+            }
             // Кончился последний ролик плейлиста — заранее следующий не
             // подготовился. Отмечаем и берём его сейчас.
             queue.getOrNull(index)?.let(::markWatched)
@@ -727,6 +972,13 @@ object PlayerController {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            // Пауза, пока ждали связь: ждать больше незачем, продолжит ▶.
+            if (!playWhenReady && _state.value.waiting) {
+                loadJob?.cancel()
+                publish(loading = false, waiting = false)
+            } else {
+                publish()
+            }
             // Таймер «в конце ролика»: плеер встал на последнем кадре.
             if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 queue.getOrNull(index)?.let(::markWatched)
@@ -748,9 +1000,12 @@ object PlayerController {
             reportJob?.cancel()
             if (isPlaying) {
                 reportJob = scope.launch {
+                    delay(STEADY_MS)
+                    steady()
+                    delay(REPORT_EVERY_MS - STEADY_MS)
                     while (isActive) {
-                        delay(REPORT_EVERY_MS)
                         reportPosition()
+                        delay(REPORT_EVERY_MS)
                     }
                 }
             } else {
@@ -760,24 +1015,37 @@ object PlayerController {
 
         override fun onPlayerError(error: PlaybackException) {
             val item = queue.getOrNull(index) ?: return
+            val kind = sourceOf[item.videoId]
+            // Пропала связь — ролик ни при чём: ждём её на том же месте. С ПК он
+            // рвётся раз за разом, хотя ПК и отвечает, — берём иначе.
+            if (connectionLost(error.errorCode) && !(kind == Source.PC && tries >= PC_TRIES)) {
+                Log.w(TAG, "связь оборвалась (${error.errorCodeName}), жду: ${item.videoId}")
+                if (kind == Source.PC) PcLink.forget()
+                recover(item)
+                return
+            }
             // С ПК не играет — уснул, ушли из дома, копию как раз стёрли; файл
             // на телефоне испорчен. Тот же ролик следующим способом, с того же
             // места; попытку YouTube это не тратит.
-            val kind = sourceOf[item.videoId]
             if (kind == Source.PC || kind == Source.PHONE) {
                 Log.w(TAG, "$kind не играет, беру иначе: ${error.errorCodeName}")
                 failedSources.getOrPut(item.videoId) { mutableSetOf() } += kind
                 sourceOf -= item.videoId
                 if (kind == Source.PC) PcLink.forget()
-                load(index, keepPositionMs = player?.currentPosition ?: 0)
+                load(index, keepPosition = true)
                 return
             }
-            // Ссылки YouTube живут несколько часов: после долгой паузы сервер
-            // отвечает 403. Берём свежие и продолжаем с того же места.
-            if (retried.add(item.videoId)) {
+            // Ссылки YouTube живут несколько часов и только в той сети, где их
+            // взяли: после долгой паузы или другого Wi-Fi сервер отвечает 403.
+            // Берём свежие и продолжаем с того же места.
+            val network = NetworkWatch.changes
+            val now = SystemClock.elapsedRealtime()
+            val last = refreshes[item.videoId]
+            if (mayRefresh(last, network, now)) {
                 Log.w(TAG, "ошибка плеера, беру свежие ссылки: ${error.errorCodeName}")
+                refreshes[item.videoId] = refreshed(last, network, now)
                 forgetPlayable(item.videoId)
-                load(index, keepPositionMs = player?.currentPosition ?: 0)
+                load(index, keepPosition = true)
             } else {
                 skip(item, error)
             }

@@ -225,12 +225,10 @@ internal fun PlayerOverlay(
                 ) {
                     RoundButton(Icons.Rewind, "Назад на 10 секунд") { PlayerController.player?.seekBack() }
                     RoundButton(
-                        if (state.isPlaying) Icons.Pause else Icons.Play,
-                        if (state.isPlaying) "Пауза" else "Играть",
+                        if (state.wantsPlay) Icons.Pause else Icons.Play,
+                        if (state.wantsPlay) "Пауза" else "Играть",
                         big = true,
-                    ) {
-                        PlayerController.player?.let { if (it.isPlaying) it.pause() else it.play() }
-                    }
+                    ) { PlayerController.togglePlay() }
                     RoundButton(Icons.Next, "Пропустить — в историю") { PlayerController.skip() }
                 }
                 if (fullscreen) {
@@ -246,6 +244,14 @@ internal fun PlayerOverlay(
                 }
             }
         }
+        // Во весь экран с кнопками — выше полосы прокрутки, чтобы не закрывать её.
+        if (state.waiting && !state.isPlaying) {
+            WaitingNote(
+                "Нет связи — жду и продолжу с этого места",
+                Modifier.align(Alignment.BottomCenter)
+                    .padding(bottom = if (fullscreen && controls) 68.dp else 12.dp),
+            )
+        }
         // Увеличено — видно во сколько раз; нажатие — обычный вид. Поверх
         // затемнения кнопок, чтобы читалось.
         if (zoom != null && zoom.zoomed && (pinchShown || controls)) {
@@ -260,6 +266,19 @@ internal fun PlayerOverlay(
             )
         }
     }
+}
+
+/** Связь пропала, ролик ждёт её на своём месте — плашка поверх кадра. */
+@Composable
+internal fun WaitingNote(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text,
+        color = Color.White,
+        style = MaterialTheme.typography.labelMedium,
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+    )
 }
 
 /** 2.5 → «2,5×», 3 → «3×». */

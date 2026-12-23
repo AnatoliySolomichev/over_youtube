@@ -12,6 +12,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import io.github.anatoliysolomichev.overyoutube.data.PcInfo
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -39,6 +40,8 @@ object PcLink {
         OkHttpClient.Builder()
             .connectTimeout(1500, TimeUnit.MILLISECONDS)
             .readTimeout(2000, TimeUnit.MILLISECONDS)
+            // Каждый раз — новым соединением: старое могло остаться в прежней сети.
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
             .build()
     }
 

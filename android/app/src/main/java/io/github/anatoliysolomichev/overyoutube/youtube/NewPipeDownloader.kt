@@ -1,6 +1,8 @@
 package io.github.anatoliysolomichev.overyoutube.youtube
 
 import java.util.concurrent.TimeUnit
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.downloader.Downloader
@@ -12,11 +14,24 @@ import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
  * Сетевой слой для NewPipeExtractor: через него он ходит к YouTube за
  * страницами и ответами плеера. Сами видеоданные качает не он, а плеер.
  */
-class NewPipeDownloader(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build(),
-) : Downloader() {
+class NewPipeDownloader : Downloader() {
+    @Volatile
+    private var client = OkHttpClient.Builder()
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * Сеть сменилась — новые соединения, а запросы в пути бросаем. Прежняя сеть
+     * гаснет не сразу, и соединения в ней ещё живы, но ссылки на видео
+     * привязаны к адресу, с которого их спросили: взятые по старому соединению
+     * в новой сети не годятся.
+     */
+    fun onNetworkChanged() {
+        val old = client
+        client = old.newBuilder().dispatcher(Dispatcher()).connectionPool(ConnectionPool()).build()
+        old.dispatcher.cancelAll()
+        old.connectionPool.evictAll()
+    }
 
     override fun execute(request: Request): Response {
         val data = request.dataToSend()

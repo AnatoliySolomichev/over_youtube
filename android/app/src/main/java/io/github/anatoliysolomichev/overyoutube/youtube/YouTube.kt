@@ -46,6 +46,12 @@ class NotPlayable(message: String) : Exception(message)
 object YouTube {
     @Volatile
     private var ready = false
+    private val downloader by lazy { NewPipeDownloader() }
+
+    /** Телефон перешёл в другую сеть (NetworkWatch). */
+    fun onNetworkChanged() {
+        if (ready) downloader.onNetworkChanged()
+    }
 
     fun init() {
         if (ready) return
@@ -53,7 +59,7 @@ object YouTube {
             if (ready) return
             val locale = Locale.getDefault()
             NewPipe.init(
-                NewPipeDownloader(),
+                downloader,
                 Localization.fromLocale(locale),
                 ContentCountry(locale.country.ifEmpty { "US" }),
             )

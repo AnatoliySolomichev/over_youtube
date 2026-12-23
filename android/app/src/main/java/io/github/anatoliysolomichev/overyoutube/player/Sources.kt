@@ -54,8 +54,10 @@ object Sources {
      */
     val dataSourceFactory: DataSource.Factory by lazy {
         val http = DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(30_000)
+            // Недолго: на краю Wi-Fi соединение виснет, и чем раньше это понять,
+            // тем скорее пойдёт новое — уже по другой сети.
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(10_000)
             .setAllowCrossProtocolRedirects(true)
         val resolving = ResolvingDataSource.Factory(http) { spec ->
             val url = spec.uri.toString()
@@ -105,27 +107,22 @@ object Sources {
         .setArtworkUri(item.thumbnail.ifEmpty { "https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg" }.toUri())
         .build()
 
+    /** Ролик, который ещё готовится: название и картинка для уведомления. */
+    fun mediaItem(item: FeedItem, uri: Uri? = null): MediaItem = MediaItem.Builder()
+        .setMediaId(item.videoId)
+        .setUri(uri)
+        .setMediaMetadata(metadata(item))
+        .build()
+
     /** Копия с домашнего ПК: обычный mp4 по HTTP — без NewPipe и без YouTube. */
-    fun pcSource(url: String, item: FeedItem): MediaSource {
-        val mediaItem = MediaItem.Builder()
-            .setMediaId(item.videoId)
-            .setUri(url)
-            .setMediaMetadata(metadata(item))
-            .build()
-        return ProgressiveMediaSource.Factory(PcLink.dataSourceFactory()).createMediaSource(mediaItem)
-    }
+    fun pcSource(url: String, item: FeedItem): MediaSource =
+        ProgressiveMediaSource.Factory(PcLink.dataSourceFactory()).createMediaSource(mediaItem(item, url.toUri()))
 
     /** Скачанное на телефон («Загрузки»): видео и звук — отдельные файлы,
      *  плеер играет их вместе. video = null — только звук. */
     fun localSource(video: File?, audio: File, item: FeedItem): MediaSource {
         val factory = ProgressiveMediaSource.Factory(FileDataSource.Factory())
-        fun source(file: File) = factory.createMediaSource(
-            MediaItem.Builder()
-                .setMediaId(item.videoId)
-                .setUri(Uri.fromFile(file))
-                .setMediaMetadata(metadata(item))
-                .build()
-        )
+        fun source(file: File) = factory.createMediaSource(mediaItem(item, Uri.fromFile(file)))
         val sound = source(audio)
         return if (video == null) sound else MergingMediaSource(true, source(video), sound)
     }

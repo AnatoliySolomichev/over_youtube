@@ -183,7 +183,7 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
                 SkipNotice(state.skipped, Modifier.padding(top = 6.dp))
                 state.error?.let {
                     Spacer(Modifier.height(6.dp))
-                    Text("Не открылся $it", style = MaterialTheme.typography.bodySmall,
+                    Text(it, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error)
                 }
             }

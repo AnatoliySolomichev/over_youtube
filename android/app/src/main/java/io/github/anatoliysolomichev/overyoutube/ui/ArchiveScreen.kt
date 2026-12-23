@@ -1,18 +1,22 @@
 package io.github.anatoliysolomichev.overyoutube.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -37,9 +41,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.compose.AsyncImage
 import io.github.anatoliysolomichev.overyoutube.data.ArchiveOverview
 import io.github.anatoliysolomichev.overyoutube.data.ArchiveTask
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
@@ -288,44 +295,69 @@ private fun NoticeRow(notice: Notice, onRetry: (() -> Unit)? = null) {
     }
 }
 
-/** Ролик в архиве: что с ним на ПК, заметка с тегами. onRetry — не скачался:
- *  кнопка «Повторить». */
+/**
+ * Ролик в архиве: картинка, как в ленте, — по ней его и узнают, — что с ним на
+ * ПК, заметка с тегами. onRetry — не скачался: кнопка «Повторить».
+ */
 @Composable
 private fun TaskRow(task: ArchiveTask, onClick: (() -> Unit)?, onRetry: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
+    val failed = task.status == "failed"
+    val quality = task.profile?.let(::profileLabel)
+    val status = when (task.status) {
+        "pending" -> "ждёт ПК"
+        "running" -> "качается на ПК"
+        "done" -> listOfNotNull("скачано", task.bytes?.takeIf { it > 0 }?.let(::humanBytes),
+            relativeTime(task.finishedAt).takeIf { it.isNotEmpty() }).joinToString(" · ")
+        "failed" -> "не скачалось" + (task.error?.let { ": ${it.take(160)}" } ?: "")
+        "skipped" -> "пропущено"
+        else -> task.status
+    }
+    val statusLine = listOfNotNull(status, quality).joinToString(" · ")
     Column(
         Modifier.fillMaxWidth()
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
-        Text(
-            task.title.ifEmpty { task.url },
-            style = MaterialTheme.typography.titleSmall,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (task.channelTitle.isNotEmpty()) {
-            Text(task.channelTitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        Row {
+            if (task.videoId != null) {
+                TaskThumbnail(task.videoId, task.duration)
+                Spacer(Modifier.width(12.dp))
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    task.title.ifEmpty { task.url },
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (task.channelTitle.isNotEmpty()) {
+                    Text(
+                        task.channelTitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                // Причина неудачи длинная — ей место ниже, во всю ширину.
+                if (!failed) {
+                    Text(statusLine, style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                }
+            }
         }
-        val quality = task.profile?.let(::profileLabel)
-        val status = when (task.status) {
-            "pending" -> "ждёт ПК"
-            "running" -> "качается на ПК"
-            "done" -> listOfNotNull("скачано", task.bytes?.takeIf { it > 0 }?.let(::humanBytes),
-                relativeTime(task.finishedAt).takeIf { it.isNotEmpty() }).joinToString(" · ")
-            "failed" -> "не скачалось" + (task.error?.let { ": ${it.take(160)}" } ?: "")
-            "skipped" -> "пропущено"
-            else -> task.status
+        if (failed || onRetry != null) {
+            Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (failed) statusLine else "",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.error,
+                    modifier = Modifier.weight(1f),
+                )
+                if (onRetry != null) TextButton(onClick = onRetry) { Text("Повторить") }
+            }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                listOfNotNull(status, quality).joinToString(" · "),
-                style = MaterialTheme.typography.labelMedium,
-                color = if (task.status == "failed") colors.error else colors.primary,
-                modifier = Modifier.weight(1f),
-            )
-            if (onRetry != null) TextButton(onClick = onRetry) { Text("Повторить") }
-        }
+        if (task.comment.isNotEmpty() || task.tags.isNotEmpty()) Spacer(Modifier.height(4.dp))
         if (task.comment.isNotEmpty()) {
             Text(task.comment, style = MaterialTheme.typography.bodySmall, maxLines = 3,
                 overflow = TextOverflow.Ellipsis)
@@ -336,4 +368,24 @@ private fun TaskRow(task: ArchiveTask, onClick: (() -> Unit)?, onRetry: (() -> U
         }
     }
     HorizontalDivider()
+}
+
+/** Картинка ролика с длительностью в углу — того же размера, что в ленте. */
+@Composable
+private fun TaskThumbnail(videoId: String, duration: Int?) {
+    Box(
+        Modifier.width(160.dp).aspectRatio(16f / 9f)
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        AsyncImage(
+            model = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+        duration?.takeIf { it > 0 }?.let {
+            Tag(clock(it.toDouble()), Modifier.align(Alignment.BottomEnd).padding(4.dp))
+        }
+    }
 }
