@@ -14,6 +14,13 @@
 * Субтитры качаются отдельным вызовом. Если просить их вместе с видео, то
   сбой на субтитрах (а 429 там ловится легко) роняет всю загрузку целиком,
   и видео тоже не скачивается.
+* Ролик, закрытый в нашей стране «по жалобе» («This content is not available
+  on this country domain due to a legal complaint»), YouTube закрывает по
+  стране, которую называет сам запрос (gl), а не по IP. Телефон через
+  NewPipe называет страну своей локали и такой ролик играет, а yt-dlp страну
+  не называет — и YouTube берёт её по IP. Поэтому после такого отказа —
+  второй заход от имени [download].fallback_country (проверено 2026-12-23
+  на -9hytz59YA4: с того же IP ПК получил все форматы).
 """
 
 from __future__ import annotations
@@ -55,7 +62,13 @@ class FormatOption:
 
 
 class _QuietLogger:
-    """yt-dlp пишет в stdout; уводим в logging, чтобы не забивать вывод."""
+    """yt-dlp пишет в stdout; уводим в logging, чтобы не забивать вывод.
+
+    Заодно замечает отказ «закрыт в стране по жалобе»: с
+    --ignore-no-formats-error yt-dlp не падает, а только предупреждает."""
+
+    def __init__(self) -> None:
+        self.legal_block = False
 
     def debug(self, msg: str) -> None:
         if not msg.startswith("[debug] "):
@@ -65,10 +78,61 @@ class _QuietLogger:
         log.debug(msg)
 
     def warning(self, msg: str) -> None:
+        self._notice(msg)
         log.warning(msg)
 
     def error(self, msg: str) -> None:
+        self._notice(msg)
         log.error(msg)
+
+    def _notice(self, msg: str) -> None:
+        if LEGAL_BLOCK in msg:
+            self.legal_block = True
+
+
+# Подстрока отказа «This content is not available on this country domain due
+# to a legal complaint»: yt-dlp просит у YouTube английский, так что текст
+# всегда такой.
+LEGAL_BLOCK = "country domain"
+
+# Под этим ключом в параметрах YoutubeDL лежит страна, от имени которой
+# спрашивать YouTube (gl в контексте запросов innertube).
+_COUNTRY_OPT = "ytarchive_country"
+
+# Ролики, которые YouTube отдаёт только от имени другой страны: url → страна.
+# Узнаётся при первом же запросе задания (probe), дальше субтитры, обложка и
+# видео идут сразу так — без лишнего отказа на каждом шаге.
+_country_for: dict[str, str] = {}
+
+
+def _install_country_hook() -> None:
+    """Учит yt-dlp называть YouTube страну: параметр gl в контексте запросов
+    innertube. У yt-dlp такой настройки нет — оборачиваем метод, который этот
+    контекст собирает. Страна берётся из параметров YoutubeDL (_COUNTRY_OPT),
+    без неё всё как было."""
+    try:
+        from yt_dlp.extractor.youtube._base import YoutubeBaseInfoExtractor
+    except ImportError:  # другой yt-dlp — обходимся без повтора
+        log.warning("yt-dlp без YoutubeBaseInfoExtractor: повтора от имени "
+                    "другой страны не будет")
+        return
+    original = getattr(YoutubeBaseInfoExtractor, "_extract_context", None)
+    if original is None or getattr(original, "_ytarchive", False):
+        return
+
+    def _extract_context(self, ytcfg=None, default_client="web"):
+        context = original(self, ytcfg, default_client)
+        params = getattr(self._downloader, "params", None) or {}
+        country = params.get(_COUNTRY_OPT)
+        if country and isinstance(context, dict):
+            context.setdefault("client", {})["gl"] = country
+        return context
+
+    _extract_context._ytarchive = True
+    YoutubeBaseInfoExtractor._extract_context = _extract_context
+
+
+_install_country_hook()
 
 
 def _base_args(cfg: Config) -> list[str]:
@@ -93,11 +157,48 @@ def _opts(cfg: Config, extra: list[str]) -> dict:
     return opts
 
 
+def _extract(
+    cfg: Config,
+    args: list[str],
+    url: str,
+    *,
+    download: bool,
+    setup: Callable[[dict], None] | None = None,
+) -> dict | None:
+    """extract_info. Ролик, закрытый в нашей стране «по жалобе», — ещё раз от
+    имени [download].fallback_country; дальше этот ролик сразу так.
+
+    setup правит параметры YoutubeDL перед каждым заходом."""
+    fallback = cfg.download.fallback_country
+    country = _country_for.get(url)
+    while True:
+        opts = _opts(cfg, args)
+        if country:
+            opts[_COUNTRY_OPT] = country
+        if setup:
+            setup(opts)
+        logger: _QuietLogger = opts["logger"]
+        try:
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=download)
+        except Exception as exc:
+            if country or not fallback or LEGAL_BLOCK not in str(exc):
+                raise
+        else:
+            blocked = logger.legal_block and not (info or {}).get("formats")
+            if country or not fallback or not blocked:
+                return info
+        log.info("YouTube не отдаёт %s в нашей стране (жалоба) — прошу от имени %s",
+                 url, fallback)
+        if len(_country_for) > 200:
+            _country_for.clear()
+        country = _country_for[url] = fallback
+
+
 def probe(url: str, cfg: Config) -> dict:
     """Метаданные ролика без скачивания: название, канал, главы, форматы."""
-    opts = _opts(cfg, ["--skip-download", "--ignore-no-formats-error"])
-    with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    info = _extract(cfg, ["--skip-download", "--ignore-no-formats-error"], url,
+                    download=False)
     if not info:
         raise DownloadError(f"Не удалось получить данные о ролике: {url}")
     if info.get("_type") == "playlist":
@@ -182,16 +283,15 @@ def download_media(
     else:
         args += ["--merge-output-format", "mp4", "--embed-metadata"]
 
-    opts = _opts(cfg, args)
-    # По умолчанию yt-dlp глотает ошибку скачивания и возвращает метаданные,
-    # будто всё прошло: при 403 в архиве оставалась папка без видео, а задание
-    # считалось выполненным. Пусть падает — тогда видно «Не скачалось».
-    opts["ignoreerrors"] = False
-    if progress:
-        opts["progress_hooks"] = [progress]
+    def setup(opts: dict) -> None:
+        # По умолчанию yt-dlp глотает ошибку скачивания и возвращает метаданные,
+        # будто всё прошло: при 403 в архиве оставалась папка без видео, а задание
+        # считалось выполненным. Пусть падает — тогда видно «Не скачалось».
+        opts["ignoreerrors"] = False
+        if progress:
+            opts["progress_hooks"] = [progress]
 
-    with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    info = _extract(cfg, args, url, download=True, setup=setup)
     if not info:
         raise DownloadError(f"Скачивание не удалось: {url}")
     return info
@@ -234,8 +334,7 @@ def download_subtitles(url: str, dest: Path, cfg: Config) -> list[Path]:
     for extra, stem in passes:
         args = common + extra + ["-o", str(dest / f"{stem}.%(ext)s")]
         try:
-            with YoutubeDL(_opts(cfg, args)) as ydl:
-                ydl.extract_info(url, download=True)
+            _extract(cfg, args, url, download=True)
         except Exception as exc:
             log.warning("субтитры (%s) не скачались для %s: %s", stem, url, exc)
 
@@ -255,8 +354,7 @@ def download_thumbnail(
         "-o", str(dest / f"{filename_stem}.%(ext)s"),
     ]
     try:
-        with YoutubeDL(_opts(cfg, args)) as ydl:
-            ydl.extract_info(url, download=True)
+        _extract(cfg, args, url, download=True)
     except Exception as exc:
         log.warning("обложка не скачалась для %s: %s", url, exc)
         return None

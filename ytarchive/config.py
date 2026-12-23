@@ -80,6 +80,9 @@ class DownloadConfig:
     sleep_requests: float = 1.0
     retries: int = 5
     profiles: dict[str, str] = field(default_factory=dict)
+    # Страна, от имени которой спросить YouTube ещё раз, если ролик закрыт
+    # в нашей «по жалобе» (см. ytdlp.py). Пусто — не спрашивать.
+    fallback_country: str = "US"
 
 
 @dataclass(frozen=True)
@@ -188,6 +191,7 @@ def load(path: Path | str | None = None) -> Config:
             sleep_requests=float(dl.get("sleep_requests", 1.0)),
             retries=int(dl.get("retries", 5)),
             profiles=profiles,
+            fallback_country=str(dl.get("fallback_country", "US")).strip().upper(),
         ),
         tools=ToolsConfig(
             deno=deno,
