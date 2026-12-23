@@ -5,6 +5,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -39,6 +40,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
+import java.util.Locale
 import androidx.compose.ui.unit.dp
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import kotlinx.coroutines.delay
@@ -60,7 +62,9 @@ internal fun rememberProgress(videoId: String?): Pair<Long, Long> {
  * Управление как у YouTube, поверх видео: касание — показать или спрятать
  * кнопки; двойное касание справа или слева — на 10 секунд вперёд или назад
  * (ещё касания — ещё по 10); долгое нажатие — 2×, пока держишь; свайп вниз —
- * свернуть в окно (во весь экран — выйти), вверх — во весь экран.
+ * свернуть в окно (во весь экран — выйти), вверх — во весь экран. Двумя
+ * пальцами — увеличить (zoom), увеличенное двигается одним пальцем; тогда
+ * свайп вниз-вверх не сворачивает. Слева вверху с кнопками — качество.
  */
 @Composable
 internal fun PlayerOverlay(
@@ -69,20 +73,31 @@ internal fun PlayerOverlay(
     onFullscreen: (Boolean) -> Unit,
     onMinimize: () -> Unit,
     modifier: Modifier = Modifier,
+    zoom: VideoZoom? = null,
 ) {
     var controls by remember { mutableStateOf(false) }
+    var qualityOpen by remember { mutableStateOf(false) }
+    // Когда пальцы последний раз меняли увеличение — плашка «2,5×» видна, пока щиплешь.
+    var pinchAt by remember { mutableLongStateOf(0L) }
+    var pinchShown by remember { mutableStateOf(false) }
     var hintForward by remember { mutableStateOf(true) }
     var hintSeconds by remember { mutableStateOf(0) }
     var hintAt by remember { mutableLongStateOf(0L) }
     var fast by remember { mutableStateOf(false) }
     var dragY by remember { mutableFloatStateOf(0f) }
 
-    // Кнопки сами прячутся через 3 секунды, пока идёт видео.
-    LaunchedEffect(controls, state.isPlaying) {
-        if (controls && state.isPlaying) {
+    // Кнопки сами прячутся через 3 секунды, пока идёт видео (и не открыто меню качества).
+    LaunchedEffect(controls, state.isPlaying, qualityOpen) {
+        if (controls && state.isPlaying && !qualityOpen) {
             delay(3_000)
             controls = false
         }
+    }
+    LaunchedEffect(pinchAt) {
+        if (pinchAt == 0L) return@LaunchedEffect
+        pinchShown = true
+        delay(1_500)
+        pinchShown = false
     }
     LaunchedEffect(hintAt) {
         if (hintAt == 0L) return@LaunchedEffect
@@ -142,7 +157,15 @@ internal fun PlayerOverlay(
                         dragY = 0f
                     },
                 )
-            },
+            }
+            // Последним: видит касание раньше двух других и забирает щипок и
+            // сдвиг увеличенного кадра себе.
+            .then(
+                if (zoom == null) Modifier
+                else Modifier.zoomGestures(zoom, state.videoAspect ?: (16f / 9f)) {
+                    pinchAt = System.currentTimeMillis()
+                }
+            ),
     ) {
         // Подсказка перемотки — полукругом у края, как у YouTube.
         if (hintSeconds > 0) {
@@ -171,6 +194,20 @@ internal fun PlayerOverlay(
         }
         AnimatedVisibility(controls, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f))) {
+                if (state.current != null && state.hasVideo) {
+                    Box(Modifier.align(Alignment.TopStart)) {
+                        Text(
+                            qualityText(state.quality),
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.padding(8.dp)
+                                .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                .clickable { qualityOpen = true }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                        QualityMenu(state, expanded = qualityOpen, onDismiss = { qualityOpen = false })
+                    }
+                }
                 IconButton(
                     onClick = { onFullscreen(!fullscreen) },
                     modifier = Modifier.align(Alignment.TopEnd),
@@ -209,7 +246,27 @@ internal fun PlayerOverlay(
                 }
             }
         }
+        // Увеличено — видно во сколько раз; нажатие — обычный вид. Поверх
+        // затемнения кнопок, чтобы читалось.
+        if (zoom != null && zoom.zoomed && (pinchShown || controls)) {
+            Text(
+                "${zoomLabel(zoom.scale)}   ✕",
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                    .clickable { zoom.reset() }
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+        }
     }
+}
+
+/** 2.5 → «2,5×», 3 → «3×». */
+private fun zoomLabel(scale: Float): String {
+    val rounded = Math.round(scale * 10) / 10f
+    return (if (rounded % 1f == 0f) rounded.toInt().toString()
+    else String.format(Locale.forLanguageTag("ru"), "%.1f", rounded)) + "×"
 }
 
 @Composable

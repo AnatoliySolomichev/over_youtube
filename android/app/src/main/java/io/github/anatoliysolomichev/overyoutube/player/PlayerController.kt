@@ -2,6 +2,7 @@ package io.github.anatoliysolomichev.overyoutube.player
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -15,12 +16,14 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
+import io.github.anatoliysolomichev.overyoutube.AppSettings
 import io.github.anatoliysolomichev.overyoutube.data.Api
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.data.PositionBody
 import io.github.anatoliysolomichev.overyoutube.data.StateBody
 import io.github.anatoliysolomichev.overyoutube.someday.Someday
 import io.github.anatoliysolomichev.overyoutube.youtube.NotPlayable
+import io.github.anatoliysolomichev.overyoutube.youtube.Playable
 import io.github.anatoliysolomichev.overyoutube.youtube.YouTube
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -62,6 +65,9 @@ import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
  *
  * Рекламу, вшитую в видео, пропускает по разметке SponsorBlock.
  *
+ * Качество с YouTube — из настроек (720p), для одного ролика его меняют
+ * в плеере: те же ссылки, другой поток, с того же места.
+ *
  * «Следующий» — с наушников, из шторки, с экрана — значит «пропустить»:
  * ролик из ленты уходит в историю удалённым (skip, SessionPlayer).
  *
@@ -97,11 +103,20 @@ object PlayerController {
         val skipped: Skipped? = null,
         /** У ролика есть картинка: скачанное «только звук» — без неё. */
         val hasVideo: Boolean = true,
+        /** Качество текущего ролика (720 — 720p); null — не известно или звук. */
+        val quality: Int? = null,
+        /** Какие ещё качества есть у YouTube — для выбора в плеере. Пусто —
+         *  ролик идёт из файла (с ПК, с телефона): там качество как скачано. */
+        val qualities: List<Int> = emptyList(),
     )
 
     enum class Source { YOUTUBE, PC, PHONE }
 
     data class Skipped(val videoId: String, val segment: SponsorBlock.Segment, val atMs: Long)
+
+    /** Где остановился в ролике: лента рисует красную полоску сразу, не
+     *  дожидаясь сервера. */
+    data class Watched(val videoId: String, val position: Double, val duration: Int?)
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
@@ -109,6 +124,9 @@ object PlayerController {
     /** Ролики, которые плеер досмотрел и отметил, — лента убирает их сразу. */
     private val _done = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val done: SharedFlow<String> = _done.asSharedFlow()
+
+    private val _positions = MutableSharedFlow<Watched>(extraBufferCapacity = 16)
+    val positions: SharedFlow<Watched> = _positions.asSharedFlow()
 
     var player: ExoPlayer? = null
         private set
@@ -132,6 +150,14 @@ object PlayerController {
     private val segments = ConcurrentHashMap<String, List<SponsorBlock.Segment>>()
     /** Отрезки, которые после «Вернуть» решено смотреть. */
     private val allowed = mutableSetOf<String>()
+    /** Потоки роликов с YouTube: сменить качество и снова подготовить
+     *  следующий ролик можно, не спрашивая YouTube заново. */
+    private val resolved = LinkedHashMap<String, Playable>()
+    /** Качество, выбранное в плеере, — для одного ролика. */
+    private val qualityFor = mutableMapOf<String, Int>()
+    /** Какое качество у ролика сейчас и какие ещё есть у YouTube. */
+    private val qualityOf = mutableMapOf<String, Int>()
+    private val qualitiesOf = mutableMapOf<String, List<Int>>()
     /** Где плеер был при прошлой проверке рекламы: пропуск — только когда
      *  ролик сам дошёл до начала отрезка, а не когда туда перемотали. */
     private var lastPosMs = -1L
@@ -152,6 +178,7 @@ object PlayerController {
     fun ensurePlayer(context: Context): ExoPlayer {
         player?.let { return it }
         app = context.applicationContext
+        AppSettings.load(app)
         val exo = ExoPlayer.Builder(app)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -308,6 +335,27 @@ object PlayerController {
         prefs.edit().putFloat("speed", speed).apply()
     }
 
+    /**
+     * Качество для текущего ролика — выбрали в плеере; следующие идут в
+     * качестве из настроек. С YouTube — те же ссылки, другой поток, с того же
+     * места. Ролик из файла (с ПК, скачанный) — дальше с YouTube.
+     */
+    fun setQuality(quality: Int) {
+        val item = queue.getOrNull(index) ?: return
+        val exo = player ?: return
+        val kind = sourceOf[item.videoId]
+        qualityFor[item.videoId] = quality
+        if (kind == Source.YOUTUBE && qualityOf[item.videoId] == quality) return
+        if (kind == Source.PC || kind == Source.PHONE) {
+            failedSources.getOrPut(item.videoId) { mutableSetOf() } += kind
+        }
+        // Ролик ещё грузится — в плеере может стоять прежний: его место не берём.
+        val here = exo.currentMediaItem?.mediaId == item.videoId
+        load(index, keepPositionMs = exo.currentPosition.takeIf { here }, play = !here || exo.playWhenReady)
+    }
+
+    private fun wantedQuality(videoId: String): Int = qualityFor[videoId] ?: AppSettings.playQuality.value
+
     /** minutes: null — выключить, 0 — в конце ролика, иначе через N минут. */
     fun setSleepTimer(minutes: Int?) {
         sleepJob?.cancel()
@@ -376,7 +424,13 @@ object PlayerController {
 
     // --- загрузка роликов ---------------------------------------------------
 
-    private class Built(val source: MediaSource, val kind: Source, val related: List<FeedItem>? = null)
+    private class Built(
+        val source: MediaSource,
+        val kind: Source,
+        val related: List<FeedItem>? = null,
+        val quality: Int? = null,
+        val qualities: List<Int> = emptyList(),
+    )
 
     private suspend fun buildSource(item: FeedItem): Built {
         val failed = failedSources[item.videoId].orEmpty().toSet()
@@ -386,7 +440,9 @@ object PlayerController {
             // Скачан на телефон — из файла, без сети вовсе.
             if (Source.PHONE !in failed) {
                 Someday.files(app, item.videoId)?.let { (video, audio) ->
-                    return@withContext Built(Sources.localSource(video, audio, item), Source.PHONE)
+                    val quality = Someday.meta(app, item.videoId)?.quality?.removeSuffix("p")?.toIntOrNull()
+                    return@withContext Built(Sources.localSource(video, audio, item), Source.PHONE,
+                        quality = quality.takeIf { video != null })
                 }
             }
             if (tryPc) {
@@ -394,11 +450,16 @@ object PlayerController {
                     return@withContext Built(Sources.pcSource(url, item), Source.PC)
                 }
             }
-            val playable = YouTube.resolve(item.videoId)
+            val wanted = wantedQuality(item.videoId)
+            val playable = cachedPlayable(item.videoId)
+                ?: YouTube.resolve(item.videoId, maxHeight = wanted).also(::rememberPlayable)
+            val video = YouTube.pickVideo(playable.videoStreams, wanted) ?: playable.video
             Built(
-                Sources.mediaSource(playable, item.thumbnail.ifEmpty { null }),
+                Sources.mediaSource(playable.copy(video = video), item.thumbnail.ifEmpty { null }),
                 Source.YOUTUBE,
                 related = playable.related,
+                quality = video?.let(YouTube::qualityOf),
+                qualities = playable.qualities,
             )
         }
     }
@@ -406,7 +467,29 @@ object PlayerController {
     private fun noteSource(item: FeedItem, built: Built) {
         sourceOf[item.videoId] = built.kind
         built.related?.let { related[item.videoId] = it }
+        if (built.quality != null) qualityOf[item.videoId] = built.quality else qualityOf -= item.videoId
+        qualitiesOf[item.videoId] = built.qualities
         fetchSegments(item.videoId)
+    }
+
+    private fun cachedPlayable(videoId: String): Playable? = synchronized(resolved) {
+        val p = resolved[videoId] ?: return null
+        if (fresh(p)) p else null.also { resolved -= videoId }
+    }
+
+    private fun rememberPlayable(p: Playable) = synchronized(resolved) {
+        resolved -= p.videoId
+        resolved[p.videoId] = p
+        while (resolved.size > 8) resolved -= resolved.keys.first()
+    }
+
+    private fun forgetPlayable(videoId: String) = synchronized(resolved) { resolved -= videoId }
+
+    /** Ссылки YouTube сами говорят, до какого времени живут (expire, в
+     *  секундах): брать их снова — пока до конца больше получаса. */
+    private fun fresh(p: Playable): Boolean {
+        val expire = Uri.parse(p.audio.content).getQueryParameter("expire")?.toLongOrNull() ?: return false
+        return expire * 1000 - System.currentTimeMillis() > 30 * 60_000L
     }
 
     /** Разметка рекламы: у скачанного — из файла, иначе у SponsorBlock. */
@@ -443,7 +526,8 @@ object PlayerController {
         return if (item.position > 5 && item.position < duration - 10) (item.position * 1000).toLong() else 0
     }
 
-    private fun load(i: Int, keepPositionMs: Long? = null) {
+    /** play = false — подготовить и не запускать (сменили качество на паузе). */
+    private fun load(i: Int, keepPositionMs: Long? = null, play: Boolean = true) {
         val item = queue.getOrNull(i) ?: return
         loadJob?.cancel()
         prefetchJob?.cancel()
@@ -469,7 +553,7 @@ object PlayerController {
             inPlayer.clear()
             inPlayer += item.videoId
             exo.prepare()
-            exo.play()
+            if (play) exo.play()
             publish(loading = false)
             prefetch()
         }
@@ -583,6 +667,7 @@ object PlayerController {
         if (position < 5) return
         val duration = exo.duration.takeIf { it != C.TIME_UNSET }?.div(1000)?.toInt()
         queue = queue.map { if (it.videoId == id) it.copy(position = position, duration = duration) else it }
+        _positions.tryEmit(Watched(id, position, duration))
         scope.launch {
             runCatching { Api.feed.setPosition(id, PositionBody(position, duration)) }
         }
@@ -598,6 +683,8 @@ object PlayerController {
                 isPlaying = player?.isPlaying == true,
                 source = current?.let { c -> sourceOf[c.videoId] },
                 related = current?.let { c -> related[c.videoId] }.orEmpty(),
+                quality = current?.let { c -> qualityOf[c.videoId] },
+                qualities = current?.let { c -> qualitiesOf[c.videoId] }.orEmpty(),
             )
         }
     }
@@ -689,6 +776,7 @@ object PlayerController {
             // отвечает 403. Берём свежие и продолжаем с того же места.
             if (retried.add(item.videoId)) {
                 Log.w(TAG, "ошибка плеера, беру свежие ссылки: ${error.errorCodeName}")
+                forgetPlayable(item.videoId)
                 load(index, keepPositionMs = player?.currentPosition ?: 0)
             } else {
                 skip(item, error)
@@ -725,6 +813,13 @@ object PlayerController {
             if (videoSize.width <= 0 || videoSize.height <= 0) return
             val aspect = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
             _state.update { it.copy(videoAspect = aspect) }
+            // Из файла (с ПК, скачанный) качество видно только по кадру. У потока
+            // YouTube оно известно заранее — по подписи.
+            val id = player?.currentMediaItem?.mediaId ?: return
+            if (sourceOf[id] != Source.YOUTUBE) {
+                qualityOf[id] = YouTube.snapQuality(minOf(videoSize.width, videoSize.height))
+                publish()
+            }
         }
     }
 }

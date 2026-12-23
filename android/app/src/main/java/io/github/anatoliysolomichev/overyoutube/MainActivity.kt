@@ -8,9 +8,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Rational
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         lifecycleScope.launch { AppSettings.screenOn.collect { updateScreenOn() } }
+        lifecycleScope.launch { AppSettings.pauseScreen.collect { updateScreenOn() } }
         // Лента на телефоне — каналы проверяются и в фоне, раз в полчаса.
         lifecycleScope.launch {
             AppSettings.serverless.collect { on ->
@@ -197,6 +198,24 @@ class MainActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var lastTouch = SystemClock.elapsedRealtime()
     private val recheckScreen = Runnable { updateScreenOn() }
+    private var started = false
+    /** Когда видео встало (пауза, таймер сна, конец); 0 — идёт или его нет. */
+    private var pausedAt = 0L
+    private var wasPlaying = false
+
+    /**
+     * Экран держим своим замком, а не флагом окна FLAG_KEEP_SCREEN_ON: флаг,
+     * когда его снимают, продлевает экран ещё на весь тайм-аут телефона
+     * (замок окна у Android — с ON_AFTER_RELEASE). Из-за этого после таймера
+     * сна экран горел долго (2026-12-23). Свой замок отпускается без
+     * продления: не касался экрана давно — гаснет сразу.
+     */
+    @Suppress("DEPRECATION")
+    private val screenLock: PowerManager.WakeLock by lazy {
+        getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "overyoutube:screen")
+            .apply { setReferenceCounted(false) }
+    }
 
     override fun onUserInteraction() {
         super.onUserInteraction()
@@ -205,37 +224,63 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Пока идёт видео, экран не гаснет — но не дольше, чем задано в настройках
-     * (5 минут без касаний), потом гаснет как обычно у телефона, а звук играет
-     * дальше. На паузе и со звуком без картинки — гаснет как обычно.
+     * Пока идёт видео, экран не гаснет — сколько задано в настройках (5 минут
+     * без касаний или пока идёт). Встало видео — на паузе, по таймеру сна, в
+     * конце — экран горит ещё «Экран на паузе» (минуту) после остановки или
+     * последнего касания и гаснет, что бы ни было выбрано для «пока идёт».
+     * Звук без картинки экран не держит.
      */
     private fun updateScreenOn() {
         handler.removeCallbacks(recheckScreen)
         val state = PlayerController.state.value
-        val minutes = AppSettings.screenOn.value
-        val left = when {
-            !state.isPlaying || !state.hasVideo || minutes == 0 -> 0L
-            minutes == AppSettings.FOREVER -> Long.MAX_VALUE
-            else -> minutes * 60_000L - (SystemClock.elapsedRealtime() - lastTouch)
+        val now = SystemClock.elapsedRealtime()
+        val showing = state.current != null && state.hasVideo
+        val playing = showing && state.isPlaying
+        when {
+            playing || !showing -> pausedAt = 0L
+            wasPlaying -> pausedAt = now
         }
+        wasPlaying = playing
+        val left = ScreenTimeout.left(
+            started = started,
+            playing = playing,
+            paused = pausedAt > 0,
+            sincePlayTouchMs = now - lastTouch,
+            sincePauseMs = now - maxOf(pausedAt, lastTouch),
+            playMinutes = AppSettings.screenOn.value,
+            pauseSeconds = AppSettings.pauseScreen.value,
+        )
         if (left > 0) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            if (left != Long.MAX_VALUE) handler.postDelayed(recheckScreen, left)
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            // Замок с запасом на случай, если приложение умрёт: дольше 10 минут
+            // подряд он сам не держит — перепроверка его продлит.
+            val hold = minOf(left, MAX_SCREEN_HOLD_MS)
+            screenLock.acquire(hold + 5_000)
+            handler.postDelayed(recheckScreen, hold)
+        } else if (screenLock.isHeld) {
+            screenLock.release()
         }
     }
 
     override fun onStart() {
         super.onStart()
+        started = true
+        updateScreenOn()
         PlayerController.setForeground(true)
     }
 
     override fun onStop() {
         super.onStop()
         // Экран погас или приложение ушло в фон без окна поверх других —
-        // играет один звук.
+        // играет один звук, и экран больше не наш.
+        started = false
+        updateScreenOn()
         PlayerController.setForeground(false)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(recheckScreen)
+        if (screenLock.isHeld) screenLock.release()
+        super.onDestroy()
     }
 
     // --- окно поверх других приложений -------------------------------------
@@ -287,5 +332,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_PLAYER = "open_player"
+        private const val MAX_SCREEN_HOLD_MS = 10 * 60_000L
     }
 }

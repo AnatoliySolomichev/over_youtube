@@ -53,14 +53,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Настройки: где живёт лента (сервер или телефон), сколько экран не гаснет
- * при видео, подписки.
+ * Настройки: где живёт лента (сервер или телефон), качество видео, сколько
+ * экран не гаснет при видео и на паузе, подписки.
  */
 @Composable
 fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val screenOn by AppSettings.screenOn.collectAsStateWithLifecycle()
+    val pauseScreen by AppSettings.pauseScreen.collectAsStateWithLifecycle()
+    val playQuality by AppSettings.playQuality.collectAsStateWithLifecycle()
     val serverless by AppSettings.serverless.collectAsStateWithLifecycle()
     var busy by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -152,12 +154,30 @@ fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit) {
 
             HorizontalDivider(Modifier.padding(vertical = 16.dp))
 
+            Text("Качество видео", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "В каком качестве ролик идёт с YouTube; нет такого — ближайшее пониже. " +
+                    "Для одного ролика его меняют в плеере («Качество»). Скачанное на " +
+                    "телефон и ролики с ПК играют в том качестве, в каком скачаны.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            for (height in AppSettings.PLAY_QUALITIES) {
+                Choice(
+                    "${height}p" + if (height == AppSettings.DEFAULT_PLAY_QUALITY) " (по умолчанию)" else "",
+                    selected = height == playQuality,
+                ) { AppSettings.setPlayQuality(context, height) }
+            }
+
+            HorizontalDivider(Modifier.padding(vertical = 16.dp))
+
             Text("Экран, пока идёт видео", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
             Text(
                 "Сколько экран не гаснет без касаний, пока играет видео. Потом гаснет, " +
-                    "как обычно у телефона, а звук играет дальше. Коснулся экрана — отсчёт " +
-                    "заново. На паузе экран гаснет как обычно.",
+                    "а звук играет дальше. Коснулся экрана — отсчёт заново.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -165,6 +185,25 @@ fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit) {
             for (minutes in AppSettings.SCREEN_ON_CHOICES) {
                 Choice(screenOnLabel(minutes), selected = minutes == screenOn) {
                     AppSettings.setScreenOn(context, minutes)
+                }
+            }
+
+            HorizontalDivider(Modifier.padding(vertical = 16.dp))
+
+            Text("Экран на паузе и после таймера сна", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Сколько экран ещё горит, когда видео на паузе, кончилось или его " +
+                    "остановил таймер сна, — даже при «Не гаснет, пока идёт видео». " +
+                    "Отсчёт от остановки или последнего касания. Касался экрана недавно — " +
+                    "дальше как обычно у телефона.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            for (seconds in AppSettings.PAUSE_SCREEN_CHOICES) {
+                Choice(pauseScreenLabel(seconds), selected = seconds == pauseScreen) {
+                    AppSettings.setPauseScreen(context, seconds)
                 }
             }
             Spacer(Modifier.height(32.dp))
@@ -228,6 +267,19 @@ private fun Choice(label: String, selected: Boolean, enabled: Boolean = true, on
         Spacer(Modifier.width(12.dp))
         Text(label, style = MaterialTheme.typography.bodyLarge)
     }
+}
+
+/** «Гаснет сразу», «30 секунд», «1 минута», «2 минуты», «10 минут». */
+private fun pauseScreenLabel(seconds: Int): String {
+    val minutes = seconds / 60
+    val text = when {
+        seconds == 0 -> "Гаснет сразу"
+        seconds < 60 -> "$seconds секунд"
+        minutes % 10 == 1 && minutes % 100 != 11 -> "$minutes минута"
+        minutes % 10 in 2..4 && minutes % 100 !in 12..14 -> "$minutes минуты"
+        else -> "$minutes минут"
+    }
+    return text + if (seconds == AppSettings.DEFAULT_PAUSE_SCREEN) " (по умолчанию)" else ""
 }
 
 private fun screenOnLabel(minutes: Int): String = when (minutes) {

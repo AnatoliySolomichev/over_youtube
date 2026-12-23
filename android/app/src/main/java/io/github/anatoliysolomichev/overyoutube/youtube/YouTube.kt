@@ -27,7 +27,14 @@ data class Playable(
     val audio: AudioStream,
     /** Похожие со страницы ролика — тем же запросом, без лишних. */
     val related: List<FeedItem> = emptyList(),
-)
+    /** Все видеопотоки, которые умеет плеер, — чтобы сменить качество, не
+     *  спрашивая YouTube заново (ссылки живут несколько часов). */
+    val videoStreams: List<VideoStream> = emptyList(),
+) {
+    /** Какие качества есть у ролика: 1080, 720, … — сверху лучшее. */
+    val qualities: List<Int>
+        get() = videoStreams.map(YouTube::qualityOf).filter { it > 0 }.distinct().sortedDescending()
+}
 
 /** Ролик не сыграть своим плеером — объяснение для человека. */
 class NotPlayable(message: String) : Exception(message)
@@ -54,8 +61,18 @@ object YouTube {
         }
     }
 
-    /** Достаёт потоки. Ходит в сеть — звать не из главного потока. */
-    fun resolve(videoId: String, maxHeight: Int = 720, audioOnly: Boolean = false): Playable {
+    /**
+     * Достаёт потоки. Ходит в сеть — звать не из главного потока.
+     * maxHeight — качество (720 = 720p): берётся оно или ближайшее пониже.
+     * thriftyAudio — звук поэкономнее (~50 кбит/с вместо 128): для 144p,
+     * где иначе звук весил бы больше картинки.
+     */
+    fun resolve(
+        videoId: String,
+        maxHeight: Int = 720,
+        audioOnly: Boolean = false,
+        thriftyAudio: Boolean = false,
+    ): Playable {
         init()
         val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
         when (info.streamType) {
@@ -63,13 +80,16 @@ object YouTube {
                 throw NotPlayable("Это трансляция — её пока смотреть в YouTube")
             else -> Unit
         }
-        val audio = pickAudio(info.audioStreams)
+        val audio = pickAudio(info.audioStreams, thriftyAudio)
             ?: throw NotPlayable("У ролика не нашлось звуковой дорожки")
         val video = if (audioOnly) null else pickVideo(info.videoOnlyStreams, maxHeight)
         if (video == null && !audioOnly && info.videoOnlyStreams.isNotEmpty()) {
             throw NotPlayable("Не нашлось видеопотока, который умеет плеер")
         }
-        return Playable(videoId, info.name, info.uploaderName, info.duration, video, audio, related(info))
+        return Playable(
+            videoId, info.name, info.uploaderName, info.duration, video, audio, related(info),
+            videoStreams = info.videoOnlyStreams.filter(::usable),
+        )
     }
 
     /** Похожие ролики: без входа в аккаунт YouTube они не личные — по самому
@@ -107,41 +127,63 @@ object YouTube {
         return info.id to info.name
     }
 
-    /** Высота из подписи качества: «720p60» → 720. */
-    internal fun heightOf(stream: VideoStream): Int =
-        stream.height.takeIf { it > 0 }
-            ?: stream.resolution.substringBefore('p').toIntOrNull()
+    /**
+     * Качество потока, как его подписывает YouTube: «720p60» → 720. Это
+     * меньшая сторона кадра: у вертикального ролика 1080×1920 — 1080p, а не
+     * 1920. Без подписи — меньшая сторона по размерам.
+     */
+    fun qualityOf(stream: VideoStream): Int =
+        // Геттер, а не поле resolution: поле у NewPipe устарело.
+        stream.getResolution().substringBefore('p').toIntOrNull()?.takeIf { it > 0 }
+            ?: listOf(stream.width, stream.height).filter { it > 0 }.minOrNull()
             ?: 0
 
+    private val STANDARD_QUALITIES = listOf(144, 240, 360, 480, 720, 1080, 1440, 2160, 4320)
+
+    /** Меньшая сторона кадра → ближайшее привычное качество: 338 → 360. */
+    fun snapQuality(shortSide: Int): Int =
+        STANDARD_QUALITIES.minBy { kotlin.math.abs(it - shortSide) }
+
+    /** Поток, который умеет плеер: обычная ссылка и itag — по нему строится
+     *  DASH-манифест. */
+    private fun usable(stream: VideoStream) =
+        stream.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && stream.itagItem != null
+
     /**
-     * Видео: H.264 (mp4) — его аппаратно декодирует любой телефон; не выше
-     * maxHeight; при равной высоте 30 кадров лучше 60 — на скорости 4× это
-     * вдвое меньше работы. Нужен itag: по нему строится DASH-манифест.
+     * Видео: H.264 (mp4) — его аппаратно декодирует любой телефон; качество
+     * не выше maxHeight; при равном 30 кадров лучше 60 — на скорости 4× это
+     * вдвое меньше работы. Ниже maxHeight ничего нет — самое низкое.
      */
-    internal fun pickVideo(streams: List<VideoStream>, maxHeight: Int): VideoStream? {
-        val usable = streams.filter {
-            it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.itagItem != null
-        }
+    fun pickVideo(streams: List<VideoStream>, maxHeight: Int): VideoStream? {
+        val usable = streams.filter(::usable)
         fun best(format: MediaFormat?): VideoStream? = usable
-            .filter { (format == null || it.format == format) && heightOf(it) in 1..maxHeight }
-            .sortedWith(compareByDescending<VideoStream> { heightOf(it) }.thenBy { it.fps })
+            .filter { (format == null || it.format == format) && qualityOf(it) in 1..maxHeight }
+            .sortedWith(compareByDescending<VideoStream> { qualityOf(it) }.thenBy { it.fps })
             .firstOrNull()
         return best(MediaFormat.MPEG_4) ?: best(MediaFormat.WEBM) ?: best(null)
-            ?: usable.minByOrNull { heightOf(it) }
+            ?: usable.minByOrNull { qualityOf(it) }
     }
 
     /**
      * Звук: оригинальная дорожка, а не автоматический дубляж, который YouTube
      * теперь добавляет к роликам; из них — AAC (m4a) с наибольшим битрейтом.
+     * thrifty — самая лёгкая из нормальных (от 45 кбит/с: ниже YouTube
+     * отдаёт «ультранизкое», в нём и речь хрипит).
      */
-    internal fun pickAudio(streams: List<AudioStream>): AudioStream? {
+    internal fun pickAudio(streams: List<AudioStream>, thrifty: Boolean = false): AudioStream? {
         val usable = streams.filter {
             it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.itagItem != null
         }.ifEmpty { streams }
         val original = usable.filter {
             it.audioTrackType == AudioTrackType.ORIGINAL || it.audioTrackType == null
         }.ifEmpty { usable }
+        if (thrifty) {
+            original.filter { it.averageBitrate >= THRIFTY_MIN_KBPS }.minByOrNull { it.averageBitrate }
+                ?.let { return it }
+        }
         return original.filter { it.format == MediaFormat.M4A }.maxByOrNull { it.averageBitrate }
             ?: original.maxByOrNull { it.averageBitrate }
     }
+
+    private const val THRIFTY_MIN_KBPS = 45
 }

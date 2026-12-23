@@ -11,12 +11,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -452,7 +454,7 @@ internal fun VideoRow(
                     "delete" -> Tag("удаляется", Modifier.align(Alignment.TopEnd).padding(4.dp))
                 }
                 // Сколько идёт ролик и где остановился — как у YouTube: время в углу,
-                // красная полоска просмотренного внизу.
+                // внизу полоска во всю ширину, просмотренная часть — красная.
                 val duration = item.duration?.takeIf { it > 0 }
                 val watched = item.position > 5
                 val time = when {
@@ -461,15 +463,12 @@ internal fun VideoRow(
                     watched -> "▶ ${clock(item.position)}"
                     else -> null
                 }
-                time?.let { Tag(it, Modifier.align(Alignment.BottomEnd).padding(start = 4.dp, end = 4.dp, bottom = 6.dp)) }
-                if (watched && duration != null) {
-                    Box(
-                        Modifier.align(Alignment.BottomStart)
-                            .fillMaxWidth((item.position / duration).toFloat().coerceIn(0f, 1f))
-                            .height(3.dp)
-                            .background(YOUTUBE_RED),
-                    )
+                val barOf = duration?.takeIf { watched }
+                time?.let {
+                    Tag(it, Modifier.align(Alignment.BottomEnd)
+                        .padding(start = 4.dp, end = 4.dp, bottom = if (barOf != null) 8.dp else 4.dp))
                 }
+                barOf?.let { WatchedBar(item.position / it, Modifier.align(Alignment.BottomStart)) }
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -510,6 +509,25 @@ internal fun VideoRow(
                 }
             }
         }
+    }
+}
+
+/**
+ * Сколько ролика просмотрено — как у YouTube: серая полоска во всю ширину
+ * обложки, просмотренная часть красная. Чуть-чуть просмотренного всё равно
+ * видно: красного не меньше 8 dp — иначе его съедает скругление угла.
+ */
+@Composable
+internal fun WatchedBar(fraction: Double, modifier: Modifier = Modifier) {
+    Box(
+        modifier.fillMaxWidth().height(4.dp).background(Color(0x99AAAAAA)),
+    ) {
+        Box(
+            Modifier.fillMaxHeight()
+                .widthIn(min = 8.dp)
+                .fillMaxWidth(fraction.toFloat().coerceIn(0f, 1f))
+                .background(YOUTUBE_RED),
+        )
     }
 }
 

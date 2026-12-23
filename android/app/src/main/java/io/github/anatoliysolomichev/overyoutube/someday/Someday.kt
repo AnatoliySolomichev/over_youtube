@@ -49,7 +49,14 @@ object Someday {
     private const val KEEP_FREE_BYTES = 2L * 1024 * 1024 * 1024
     /** Кусок, которым качается поток: читать его надо по порядку, как плеер. */
     private const val CHUNK = 2L * 1024 * 1024
-    val QUALITIES = listOf("360p", "480p", "720p", "audio")
+    /** Что можно выбрать в «Скачать на телефон». 144p — с экономным звуком. */
+    val QUALITIES = listOf("144p", "240p", "360p", "480p", "720p", "1080p", "audio")
+
+    /** Сколько весит час ролика, МБ, — на глаз, для подсказки в диалоге. */
+    val MB_PER_HOUR = mapOf(
+        "144p" to 70, "240p" to 160, "360p" to 200, "480p" to 300,
+        "720p" to 500, "1080p" to 1000, "audio" to 60,
+    )
 
     @Serializable
     data class Meta(
@@ -57,7 +64,7 @@ object Someday {
         val title: String = "",
         val channelTitle: String = "",
         val duration: Int? = null,
-        /** 360p | 480p | 720p | audio */
+        /** 144p | 240p | 360p | 480p | 720p | 1080p | audio */
         val quality: String = "360p",
         /** Имена файлов; videoFile = null — только звук. */
         val videoFile: String? = null,
@@ -185,7 +192,10 @@ object Someday {
             ?: Meta(item.videoId, item.title.orEmpty(), item.channelTitle.orEmpty(), item.duration)
         val audioOnly = meta.quality == "audio"
         val height = meta.quality.removeSuffix("p").toIntOrNull() ?: 360
-        val playable = YouTube.resolve(item.videoId, maxHeight = height, audioOnly = audioOnly)
+        // 144p берут ради места: звук 128 кбит/с весил бы больше картинки —
+        // к нему звук поэкономнее, ~50 кбит/с (речь звучит нормально).
+        val playable = YouTube.resolve(item.videoId, maxHeight = height, audioOnly = audioOnly,
+            thriftyAudio = !audioOnly && height <= 144)
         val video = playable.video
         val audio = playable.audio
         val dir = dir(context, item.videoId).apply { mkdirs() }

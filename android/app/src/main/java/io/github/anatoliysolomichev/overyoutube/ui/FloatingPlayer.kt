@@ -1,5 +1,7 @@
 package io.github.anatoliysolomichev.overyoutube.ui
 
+import android.view.LayoutInflater
+import android.view.View
 import androidx.annotation.OptIn
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -51,6 +53,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
+import io.github.anatoliysolomichev.overyoutube.R
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import kotlin.math.roundToInt
 
@@ -58,6 +61,10 @@ import kotlin.math.roundToInt
  * Видео плеера на экране. Пока такое окно есть, плеер качает и показывает
  * картинку; нет ни одного — играет один звук (PlayerController.attachSurface).
  * Плеер — SessionPlayer: «следующий» на видео тоже значит «пропустить».
+ *
+ * zoom — видео можно увеличивать (экран плеера): оно рисуется на TextureView,
+ * чтобы увеличенный кадр обрезался по краю окна. Плавающее окно и окно поверх
+ * других приложений — без увеличения, на SurfaceView: он экономнее.
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -67,6 +74,7 @@ fun VideoSurface(
     controls: Boolean,
     fullscreen: Boolean = false,
     onFullscreen: ((Boolean) -> Unit)? = null,
+    zoom: VideoZoom? = null,
 ) {
     DisposableEffect(Unit) {
         PlayerController.attachSurface(true)
@@ -74,7 +82,12 @@ fun VideoSurface(
     }
     AndroidView(
         factory = { ctx ->
-            PlayerView(ctx).apply {
+            val view = if (zoom != null) {
+                LayoutInflater.from(ctx).inflate(R.layout.zoomable_player_view, null, false) as PlayerView
+            } else {
+                PlayerView(ctx)
+            }
+            view.apply {
                 player = PlayerController.sessionPlayer
                 useController = controls
                 if (controls) {
@@ -94,6 +107,17 @@ fun VideoSurface(
         update = {
             it.player = PlayerController.sessionPlayer
             if (controls) it.setFullscreenButtonState(fullscreen)
+            // Увеличение — у рамки с кадром, а не у всего PlayerView: крутилка
+            // догрузки остаётся обычного размера. Чтения состояния здесь
+            // AndroidView отслеживает сам и зовёт update снова.
+            if (zoom != null) {
+                it.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)?.apply {
+                    scaleX = zoom.scale
+                    scaleY = zoom.scale
+                    translationX = zoom.offsetX
+                    translationY = zoom.offsetY
+                }
+            }
         },
         onRelease = { it.player = null },
         modifier = modifier,

@@ -17,28 +17,72 @@ object AppSettings {
     /** Варианты: 0 — гаснет как обычно, FOREVER — пока идёт видео. */
     val SCREEN_ON_CHOICES = listOf(0, DEFAULT_SCREEN_ON, 15, 30, FOREVER)
 
+    /** Сколько секунд экран ещё горит, когда видео на паузе или его остановил
+     *  таймер сна (с 0.9; до этого после таймера экран горел ещё весь
+     *  тайм-аут телефона). */
+    const val DEFAULT_PAUSE_SCREEN = 60
+    val PAUSE_SCREEN_CHOICES = listOf(0, 30, DEFAULT_PAUSE_SCREEN, 120, 300, 600)
+
+    /** Качество, в котором ролик идёт с YouTube, если в плеере не выбрано
+     *  другое: высота кадра, «720» — 720p. 720 — как было до 0.9. */
+    const val DEFAULT_PLAY_QUALITY = 720
+    val PLAY_QUALITIES = listOf(144, 240, 360, 480, 720, 1080)
+
+    /** «Скачать на телефон»: что предложить сначала — последнее выбранное. */
+    const val DEFAULT_DOWNLOAD_QUALITY = "360p"
+
+    /** Таймер сна «Своё время…»: что подставить в поле сначала. */
+    const val DEFAULT_SLEEP_CUSTOM = 60
+
     private const val KEY_SCREEN_ON = "screen_on_minutes"
+    private const val KEY_PAUSE_SCREEN = "pause_screen_seconds"
     private const val KEY_SERVERLESS = "serverless"
+    private const val KEY_PLAY_QUALITY = "play_quality"
+    private const val KEY_DOWNLOAD_QUALITY = "download_quality"
+    private const val KEY_SLEEP_CUSTOM = "sleep_custom_minutes"
 
     private val _screenOn = MutableStateFlow(DEFAULT_SCREEN_ON)
+    private val _pauseScreen = MutableStateFlow(DEFAULT_PAUSE_SCREEN)
     private val _serverless = MutableStateFlow(false)
+    private val _playQuality = MutableStateFlow(DEFAULT_PLAY_QUALITY)
+    private val _downloadQuality = MutableStateFlow(DEFAULT_DOWNLOAD_QUALITY)
+    private val _sleepCustom = MutableStateFlow(DEFAULT_SLEEP_CUSTOM)
 
     /** Лента живёт на телефоне, без сервера (с 0.8, на пробу): подписки,
      *  отметки, заметки — здесь, RSS проверяет сам телефон, архив уходит на
      *  ПК по Wi-Fi. false — как раньше, через сервер. */
     val serverless: StateFlow<Boolean> = _serverless.asStateFlow()
 
-    /** Сколько минут без касаний экран не гаснет, пока идёт видео. Потом —
-     *  как обычно у телефона, звук играет дальше. */
+    /** Сколько минут без касаний экран не гаснет, пока идёт видео. Потом
+     *  гаснет, звук играет дальше. */
     val screenOn: StateFlow<Int> = _screenOn.asStateFlow()
+
+    /** Сколько секунд экран не гаснет на паузе и после таймера сна; потом
+     *  гаснет, что бы ни было выбрано для «пока идёт видео». */
+    val pauseScreen: StateFlow<Int> = _pauseScreen.asStateFlow()
+
+    /** Качество с YouTube по умолчанию — высота кадра (720 = 720p). */
+    val playQuality: StateFlow<Int> = _playQuality.asStateFlow()
+
+    /** Качество «Скачать на телефон», выбранное в прошлый раз: 360p, 144p, audio… */
+    val downloadQuality: StateFlow<String> = _downloadQuality.asStateFlow()
+
+    /** Последнее «Своё время…» таймера сна, минут. */
+    val sleepCustom: StateFlow<Int> = _sleepCustom.asStateFlow()
 
     private var loaded = false
 
+    /** Читает настройки один раз на процесс; звать можно откуда угодно. */
     fun load(context: Context) {
         if (loaded) return
         loaded = true
-        _screenOn.value = prefs(context).getInt(KEY_SCREEN_ON, DEFAULT_SCREEN_ON)
-        _serverless.value = prefs(context).getBoolean(KEY_SERVERLESS, false)
+        val prefs = prefs(context)
+        _screenOn.value = prefs.getInt(KEY_SCREEN_ON, DEFAULT_SCREEN_ON)
+        _pauseScreen.value = prefs.getInt(KEY_PAUSE_SCREEN, DEFAULT_PAUSE_SCREEN)
+        _serverless.value = prefs.getBoolean(KEY_SERVERLESS, false)
+        _playQuality.value = prefs.getInt(KEY_PLAY_QUALITY, DEFAULT_PLAY_QUALITY)
+        _downloadQuality.value = prefs.getString(KEY_DOWNLOAD_QUALITY, null) ?: DEFAULT_DOWNLOAD_QUALITY
+        _sleepCustom.value = prefs.getInt(KEY_SLEEP_CUSTOM, DEFAULT_SLEEP_CUSTOM)
     }
 
     fun setServerless(context: Context, on: Boolean) {
@@ -49,6 +93,26 @@ object AppSettings {
     fun setScreenOn(context: Context, minutes: Int) {
         prefs(context).edit().putInt(KEY_SCREEN_ON, minutes).apply()
         _screenOn.value = minutes
+    }
+
+    fun setPauseScreen(context: Context, seconds: Int) {
+        prefs(context).edit().putInt(KEY_PAUSE_SCREEN, seconds).apply()
+        _pauseScreen.value = seconds
+    }
+
+    fun setPlayQuality(context: Context, height: Int) {
+        prefs(context).edit().putInt(KEY_PLAY_QUALITY, height).apply()
+        _playQuality.value = height
+    }
+
+    fun setDownloadQuality(context: Context, quality: String) {
+        prefs(context).edit().putString(KEY_DOWNLOAD_QUALITY, quality).apply()
+        _downloadQuality.value = quality
+    }
+
+    fun setSleepCustom(context: Context, minutes: Int) {
+        prefs(context).edit().putInt(KEY_SLEEP_CUSTOM, minutes).apply()
+        _sleepCustom.value = minutes
     }
 
     private fun prefs(context: Context) =

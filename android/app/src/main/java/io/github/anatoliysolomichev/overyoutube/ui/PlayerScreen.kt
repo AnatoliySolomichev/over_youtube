@@ -30,14 +30,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -56,7 +53,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -64,6 +60,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -108,6 +105,11 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
     BackHandler(onBack = onBack)
     BackHandler(enabled = fullscreen) { fullscreen = false }
 
+    // Увеличение двумя пальцами — одно на экран; новый ролик и вход-выход из
+    // полного экрана начинают с обычного вида.
+    val zoom = remember { VideoZoom() }
+    LaunchedEffect(state.current?.videoId, fullscreen) { zoom.reset() }
+
     // Android 13+: без разрешения на уведомления кнопок в шторке и на экране
     // блокировки может не быть. Спрашиваем один раз — когда плеер впервые нужен.
     val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -128,9 +130,9 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
 
     if (fullscreen) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            VideoSurface(Modifier.fillMaxSize(), controls = false)
+            VideoSurface(Modifier.fillMaxSize(), controls = false, zoom = zoom)
             PlayerOverlay(state, fullscreen = true, onFullscreen = { fullscreen = it },
-                onMinimize = onBack, modifier = Modifier.fillMaxSize())
+                onMinimize = onBack, modifier = Modifier.fillMaxSize(), zoom = zoom)
             SkipNotice(state.skipped, Modifier.align(Alignment.TopEnd).padding(16.dp))
         }
         return
@@ -149,11 +151,11 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             // Вертикальный ролик — в квадрате, а не крошкой посреди полосы 16:9.
             val boxAspect = (state.videoAspect ?: (16f / 9f)).coerceIn(1f, 16f / 9f)
-            Box(Modifier.fillMaxWidth().aspectRatio(boxAspect).background(Color.Black)) {
-                VideoSurface(Modifier.fillMaxSize(), controls = false)
+            Box(Modifier.fillMaxWidth().aspectRatio(boxAspect).background(Color.Black).clipToBounds()) {
+                VideoSurface(Modifier.fillMaxSize(), controls = false, zoom = zoom)
                 // Свайп вниз — свернуть в плавающее окно, как у YouTube.
                 PlayerOverlay(state, fullscreen = false, onFullscreen = { fullscreen = it },
-                    onMinimize = onBack, modifier = Modifier.fillMaxSize())
+                    onMinimize = onBack, modifier = Modifier.fillMaxSize(), zoom = zoom)
             }
             if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
 
@@ -206,6 +208,7 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SleepButton(state)
+                QualityButton(state)
                 // «Удалить» — то же, что «следующий» на наушниках: ролик уходит из
                 // ленты в историю, плеер идёт дальше.
                 OutlinedButton(onClick = { PlayerController.skip() }, enabled = item != null,
@@ -402,47 +405,6 @@ private fun speedLabel(speed: Float): String {
     val number = if (speed % 1f == 0f) speed.toInt().toString()
     else speed.toString().trimEnd('0').replace('.', ',')
     return "$number×"
-}
-
-@Composable
-private fun SleepButton(state: PlayerController.State) {
-    var open by remember { mutableStateOf(false) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(state.sleepAt) {
-        while (state.sleepAt != null) {
-            now = System.currentTimeMillis()
-            delay(15_000)
-        }
-    }
-    val label = when {
-        state.sleepAtEnd -> "Сон: в конце ролика"
-        state.sleepAt != null -> "Сон: ${((state.sleepAt - now) / 60_000 + 1).coerceAtLeast(1)} мин"
-        else -> "Таймер сна"
-    }
-    Box {
-        OutlinedButton(onClick = { open = true }, contentPadding = PaddingValues(horizontal = 12.dp)) {
-            Icon(Icons.Moon, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(label)
-        }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            for ((text, minutes) in listOf(
-                "15 минут" to 15, "30 минут" to 30, "45 минут" to 45,
-                "1 час" to 60, "1,5 часа" to 90, "В конце ролика" to 0,
-            )) {
-                DropdownMenuItem(text = { Text(text) }, onClick = {
-                    PlayerController.setSleepTimer(minutes)
-                    open = false
-                })
-            }
-            if (state.sleepAt != null || state.sleepAtEnd) {
-                DropdownMenuItem(text = { Text("Выключить таймер") }, onClick = {
-                    PlayerController.setSleepTimer(null)
-                    open = false
-                })
-            }
-        }
-    }
 }
 
 @Composable

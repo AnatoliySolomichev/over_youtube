@@ -96,6 +96,19 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                 _state.update { s -> s.copy(items = s.items.filterNot { it.videoId == id }) }
             }
         }
+        // Где остановился — сразу и в ленте, и в истории, и в «Загрузках»:
+        // красная полоска под роликом растёт, пока он играет в окне.
+        viewModelScope.launch {
+            PlayerController.positions.collect { w ->
+                fun List<FeedItem>.moved() = map {
+                    if (it.videoId == w.videoId) it.copy(position = w.position, duration = w.duration ?: it.duration)
+                    else it
+                }
+                _state.update { s ->
+                    s.copy(items = s.items.moved(), history = s.history?.moved(), someday = s.someday?.moved())
+                }
+            }
+        }
     }
 
     /** Забирает ленту. pulled — потянули вниз: сначала просим сервер обойти каналы. */

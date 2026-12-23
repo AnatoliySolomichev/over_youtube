@@ -53,3 +53,29 @@ fun clockPair(positionSec: Double, durationSec: Double): String {
     val hours = durationSec >= 3600 || positionSec >= 3600
     return "${clock(positionSec, hours)} / ${clock(durationSec, hours)}"
 }
+
+private val SLEEP_HOURS_MINUTES = Regex("""^(\d{1,2})\s*[:ч]\s*(\d{1,2})\s*(м|мин)?$""")
+private val SLEEP_MINUTES = Regex("""^(\d{1,4})\s*(м|мин|минут[аы]?)?$""")
+
+/** Своё время таймера сна: «45» или «45 мин» — минуты, «1:30» или «1ч30» —
+ *  часы и минуты. Не разобрать, ноль или больше суток — null. */
+fun parseSleepMinutes(text: String): Int? {
+    val t = text.trim().lowercase()
+    val minutes = SLEEP_HOURS_MINUTES.matchEntire(t)?.let { m ->
+        val (h, min) = m.destructured
+        if (min.toInt() >= 60) return null
+        h.toInt() * 60 + min.toInt()
+    } ?: SLEEP_MINUTES.matchEntire(t)?.groupValues?.get(1)?.toInt()
+    return minutes?.takeIf { it in 1..24 * 60 }
+}
+
+/** 45 → «45 мин», 90 → «1 ч 30 мин», 120 → «2 ч». */
+fun minutesLabel(minutes: Int): String {
+    val h = minutes / 60
+    val m = minutes % 60
+    return when {
+        h == 0 -> "$m мин"
+        m == 0 -> "$h ч"
+        else -> "$h ч $m мин"
+    }
+}
