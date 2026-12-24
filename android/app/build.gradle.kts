@@ -118,7 +118,9 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
         // NewPipeExtractor написан под Java 17; на старых Android части её
-        // библиотеки нет — так же подтягивает её и сам NewPipe.
+        // библиотеки нет — так же подтягивает её и сам NewPipe. Набор — полный
+        // (…_nio): в обычном нет URLDecoder.decode(…, Charset) из Android 13, а им
+        // разбираются адреса роликов — на Android 8–12 ничего бы не играло.
         isCoreLibraryDesugaringEnabled = true
     }
 }
