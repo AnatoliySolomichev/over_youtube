@@ -94,6 +94,26 @@ class PhoneArchiveTest(AioHTTPTestCase):
         resp = await self.client.get("/archive/status", headers=KEY)
         self.assertEqual([v["title"] for v in (await resp.json())["videos"]], ["Ролик"])
 
+    async def test_older_note_does_not_replace_newer(self):
+        """Телефон восстановили из старой копии: в ней правка, которую он тогда
+        не успел отправить. Здешнюю, более новую, она не затирает."""
+        def note(text, tag, at):
+            return {"video_id": vid(3), "text": text, "raw": f"{text} #{tag}", "tags": [tag], "updated_at": at}
+
+        await self.client.post("/archive/notes", headers=KEY, json={"notes": [note("Новое", "новый", 20.0)]})
+        resp = await self.client.post("/archive/notes", headers=KEY, json={"notes": [note("Старое", "старый", 10.0)]})
+        # Телефону — «сохранено», иначе присылал бы её при каждой встрече.
+        self.assertEqual((await resp.json())["saved"], [{"video_id": vid(3), "updated_at": 10.0}])
+        await self.client.post("/archive/tasks", headers=KEY, json={"tasks": [
+            {"video_id": vid(3), "comment": "Старое", "raw": "Старое #старый", "tags": ["старый"],
+             "note_updated_at": 10.0}]})
+        saved = self.db.note(vid(3))
+        self.assertEqual((saved["text"], saved["tags"], saved["updated_at"]), ("Новое", ["новый"], 20.0))
+        # Сама правка — новее: проходит, и то же время тоже (повтор безвреден).
+        for text in ("Ещё новее", "Ещё новее"):
+            await self.client.post("/archive/notes", headers=KEY, json={"notes": [note(text, "новый", 30.0)]})
+        self.assertEqual(self.db.note(vid(3))["text"], "Ещё новее")
+
     async def test_backup_request(self):
         resp = await self.client.post("/archive/backup", headers=KEY)
         self.assertEqual((await resp.json())["queued"], True)

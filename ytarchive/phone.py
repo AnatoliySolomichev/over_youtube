@@ -22,7 +22,8 @@ log = logging.getLogger(__name__)
 
 def apply_notes(cfg: Config, db: Database, notes: list) -> list[dict]:
     """Правки заметок — в базу и в notes.md: в буфере сразу, на внешнем диске,
-    если он подключён, иначе при переносе. Возвращает, что сохранено."""
+    если он подключён, иначе при переносе. Правку старее здешней не записывает.
+    Возвращает, что сохранено."""
     saved = []
     for note in notes:
         if not isinstance(note, dict):
@@ -30,12 +31,20 @@ def apply_notes(cfg: Config, db: Database, notes: list) -> list[dict]:
         video_id = str(note.get("video_id") or "")
         if not links.is_video_id(video_id):
             continue
+        updated_at = note.get("updated_at")
+        known = db.get_note(video_id)
+        if known is not None and updated_at and (known["updated_at"] or 0) > updated_at:
+            # Телефон, восстановленный из старой копии данных, приносит и старые
+            # правки. «Сохранено» — чтобы больше эту не присылал.
+            log.info("заметка к %s здесь новее, чем на телефоне, — оставлена", video_id)
+            saved.append({"video_id": video_id, "updated_at": updated_at})
+            continue
         db.save_note(
             video_id,
             text=str(note.get("text") or ""),
             raw=str(note.get("raw") or ""),
             tag_list=[str(t) for t in note.get("tags") or []],
-            updated_at=note.get("updated_at"),
+            updated_at=updated_at,
         )
         try:
             written = backupmod.sync_note(cfg, db, video_id)
@@ -44,7 +53,7 @@ def apply_notes(cfg: Config, db: Database, notes: list) -> list[dict]:
             written = False
         log.info("заметка к %s обновлена%s", video_id,
                  "" if written else " — notes.md перепишется позже")
-        saved.append({"video_id": video_id, "updated_at": note.get("updated_at")})
+        saved.append({"video_id": video_id, "updated_at": updated_at})
     return saved
 
 
