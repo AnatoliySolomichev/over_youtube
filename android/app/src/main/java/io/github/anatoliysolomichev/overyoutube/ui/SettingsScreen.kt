@@ -51,11 +51,16 @@ import kotlinx.coroutines.withContext
 
 /**
  * Настройки: где живёт лента (сервер или телефон — если у сборки есть сервер),
- * подписки, архив на ПК, качество видео, сколько экран не гаснет при видео и
- * на паузе.
+ * подписки, архив на ПК, копия данных, качество видео, сколько экран не гаснет
+ * при видео и на паузе.
  */
 @Composable
-fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit, onOpenTakeout: () -> Unit) {
+fun SettingsScreen(
+    transfer: TransferViewModel,
+    onBack: () -> Unit,
+    onOpenChannels: () -> Unit,
+    onOpenTakeout: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val screenOn by AppSettings.screenOn.collectAsStateWithLifecycle()
@@ -69,6 +74,7 @@ fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit, onOpenTakeout
     var subscriptions by remember { mutableStateOf<Int?>(null) }
     var checks by remember { mutableIntStateOf(0) }
     BackHandler(onBack = onBack)
+    LaunchedEffect(Unit) { transfer.forget() }
 
     // Что с ПК, когда лента на телефоне: нашёлся ли дома и что ждёт отправки.
     LaunchedEffect(serverless, checks) {
@@ -147,6 +153,9 @@ fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit, onOpenTakeout
                     OutlinedButton(onClick = { checks++ }, modifier = Modifier.padding(top = 4.dp)) { Text("Связь с ПК") }
                 }
             }
+
+            HorizontalDivider(Modifier.padding(vertical = 16.dp))
+            BackupSection(transfer)
 
             HorizontalDivider(Modifier.padding(vertical = 16.dp))
 
@@ -246,7 +255,7 @@ private suspend fun pcSummary(): String = withContext(Dispatchers.IO) {
 
 /** Пояснение под заголовком раздела. */
 @Composable
-private fun Hint(text: String) = Text(
+internal fun Hint(text: String) = Text(
     text,
     style = MaterialTheme.typography.bodySmall,
     color = MaterialTheme.colorScheme.onSurfaceVariant,

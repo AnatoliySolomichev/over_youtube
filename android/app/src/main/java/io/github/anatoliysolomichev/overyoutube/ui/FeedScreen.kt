@@ -186,8 +186,8 @@ fun FeedScreen(
     val progress by LocalRefresher.progress.collectAsStateWithLifecycle()
     val empty = state.items.isEmpty()
     val loading = state.loading || (serverless && empty && state.channels == null)
-    val firstStart = serverless && empty && state.channels?.isEmpty() == true && !state.gathering
-    val gathering = state.gathering || (serverless && empty && !firstStart && progress != null)
+    val firstStart = !loading && serverless && empty && state.channels?.isEmpty() == true && !state.gathering
+    val gathering = !loading && (state.gathering || (serverless && empty && !firstStart && progress != null))
 
     // Новые ролики, попавшие на экран, считаются увиденными — плашка «↑ N новых» тает.
     LaunchedEffect(listState, state.fresh.isNotEmpty()) {
@@ -300,7 +300,7 @@ fun FeedScreen(
                 }
             }
 
-            if (state.fresh.isNotEmpty() && !loading && !gathering) {
+            if (state.fresh.isNotEmpty() && !empty && !gathering) {
                 FreshPill(
                     count = state.fresh.size,
                     modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),

@@ -1,7 +1,9 @@
 package io.github.anatoliysolomichev.overyoutube
 
 import android.content.Context
+import io.github.anatoliysolomichev.overyoutube.local.BackupFile
 import io.github.anatoliysolomichev.overyoutube.local.PcAgent
+import io.github.anatoliysolomichev.overyoutube.someday.Someday
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -123,6 +125,25 @@ object AppSettings {
     fun setSleepCustom(context: Context, minutes: Int) {
         prefs(context).edit().putInt(KEY_SLEEP_CUSTOM, minutes).apply()
         _sleepCustom.value = minutes
+    }
+
+    /** Настройки для копии данных. Где живёт лента, в неё не идёт: восстановленная живёт
+     *  на телефоне. */
+    fun toCopy() = BackupFile.Settings(
+        screenOn = screenOn.value,
+        pauseScreen = pauseScreen.value,
+        playQuality = playQuality.value,
+        downloadQuality = downloadQuality.value,
+        sleepCustom = sleepCustom.value,
+    )
+
+    /** Настройки из копии; значения, которых в этой версии нет, — мимо. */
+    fun fromCopy(context: Context, copy: BackupFile.Settings) {
+        copy.screenOn?.takeIf { it in SCREEN_ON_CHOICES }?.let { setScreenOn(context, it) }
+        copy.pauseScreen?.takeIf { it in PAUSE_SCREEN_CHOICES }?.let { setPauseScreen(context, it) }
+        copy.playQuality?.takeIf { it in PLAY_QUALITIES }?.let { setPlayQuality(context, it) }
+        copy.downloadQuality?.takeIf { it in Someday.QUALITIES }?.let { setDownloadQuality(context, it) }
+        copy.sleepCustom?.takeIf { it > 0 }?.let { setSleepCustom(context, it) }
     }
 
     private fun prefs(context: Context) =

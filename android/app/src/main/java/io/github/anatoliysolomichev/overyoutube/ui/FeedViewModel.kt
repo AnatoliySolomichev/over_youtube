@@ -179,7 +179,12 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         _events.emit(Event.Message(text))
     }
 
-    /** Режим сменился (сервер ↔ телефон): всё заново. */
+    /** Сообщение внизу ленты. */
+    fun tell(text: String) {
+        viewModelScope.launch { _events.emit(Event.Message(text)) }
+    }
+
+    /** Режим сменился (сервер ↔ телефон) или данные восстановлены из копии: всё заново. */
     fun reset() {
         loadJob?.cancel()
         _state.value = UiState()

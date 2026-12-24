@@ -2,6 +2,7 @@ package io.github.anatoliysolomichev.overyoutube.ui
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,6 +19,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -34,6 +37,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -43,19 +48,19 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 /** Страница Google, где для экспорта уже выбран один YouTube, — та же, что у NewPipe. */
 private const val TAKEOUT_URL = "https://takeout.google.com/takeout/custom/youtube"
 
-/** Что показывать в выборе файла: архив Google или таблицу из него. */
-private val SUBSCRIPTION_FILES = arrayOf(
+/** Что показывать в выборе файла: архив Google, таблицу из него или свою копию. */
+internal val PICKED_FILES = arrayOf(
     "application/zip", "application/x-zip-compressed", "application/octet-stream",
     "text/csv", "text/comma-separated-values",
 )
 
+internal val DOWNLOADS_FOLDER: Uri
+    get() = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download")
+
 /** Выбор файла — сразу в «Загрузках»: туда их кладёт браузер. */
 internal class PickFile : ActivityResultContracts.OpenDocument() {
     override fun createIntent(context: Context, input: Array<String>): Intent =
-        super.createIntent(context, input).putExtra(
-            DocumentsContract.EXTRA_INITIAL_URI,
-            DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download"),
-        )
+        super.createIntent(context, input).putExtra(DocumentsContract.EXTRA_INITIAL_URI, DOWNLOADS_FOLDER)
 }
 
 /** «Подписки из YouTube» — те же шаги, что на первом экране, из «Настроек». */
@@ -122,6 +127,17 @@ internal fun FirstStart(transfer: TransferViewModel, onAddChannel: () -> Unit) {
         )
         Spacer(Modifier.height(8.dp))
         OutlinedButton(onClick = onAddChannel) { Text("Добавить канал") }
+        HorizontalDivider(Modifier.padding(vertical = 24.dp))
+        Text("Или верни всё из копии", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Если приложением уже пользовался и сохранил копию данных: вернутся подписки, лента, " +
+                "история и настройки.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        RestoreButton(transfer)
     }
 }
 
@@ -130,7 +146,9 @@ internal fun FirstStart(transfer: TransferViewModel, onAddChannel: () -> Unit) {
 private fun TakeoutSteps(transfer: TransferViewModel) {
     val state by transfer.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val pick = rememberLauncherForActivityResult(PickFile()) { uri -> uri?.let(transfer::importSubscriptions) }
+    val pick = rememberLauncherForActivityResult(PickFile()) { uri ->
+        uri?.let { transfer.open(it, TransferViewModel.Place.SUBSCRIPTIONS) }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Step(1, "Открой страницу Google «Архиватор» и войди в тот аккаунт, с которым смотришь YouTube.") {
             OutlinedButton(
@@ -142,30 +160,37 @@ private fun TakeoutSteps(transfer: TransferViewModel) {
         Step(3, "Google пришлёт письмо со ссылкой, обычно в тот же день. Скачай архив на этот телефон.")
         Step(4, "Выбери скачанный файл: он в «Загрузках», имя начинается с takeout. Распаковывать не нужно.") {
             Button(
-                onClick = { pick.launch(SUBSCRIPTION_FILES) },
+                onClick = { pick.launch(PICKED_FILES) },
                 modifier = Modifier.padding(top = 4.dp),
                 enabled = state.busy == null,
             ) { Text("Выбрать файл") }
-            TransferStatus(state)
+            TransferStatus(state, TransferViewModel.Place.SUBSCRIPTIONS)
         }
     }
 }
 
-/** Что делается сейчас или чем кончилось. */
+/** Что делается сейчас или чем кончилось — если начали отсюда. Сам прокручивает экран
+ *  к себе: кнопка бывает у самого низа, и сообщение под ней не увидели бы. */
 @Composable
-internal fun TransferStatus(state: TransferViewModel.State) {
-    state.busy?.let {
-        Spacer(Modifier.height(8.dp))
-        Text(it, style = MaterialTheme.typography.bodyMedium)
-        LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
+internal fun TransferStatus(state: TransferViewModel.State, place: TransferViewModel.Place) {
+    if (state.place != place || (state.busy == null && state.message == null)) return
+    val view = remember { BringIntoViewRequester() }
+    LaunchedEffect(state) {
+        withFrameNanos { }   // сперва пусть встанет на место
+        view.bringIntoView()
     }
-    state.message?.let {
-        Spacer(Modifier.height(8.dp))
-        Text(
-            it,
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (state.failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-        )
+    Column(Modifier.fillMaxWidth().bringIntoViewRequester(view).padding(vertical = 8.dp)) {
+        state.busy?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium)
+            LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
+        }
+        state.message?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (state.failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            )
+        }
     }
 }
 

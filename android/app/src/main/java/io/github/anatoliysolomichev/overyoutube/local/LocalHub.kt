@@ -1,5 +1,6 @@
 package io.github.anatoliysolomichev.overyoutube.local
 
+import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
@@ -44,6 +45,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Лента без сервера: то же, что hub (ytarchive/feed.py, db.py, hub.py), только
@@ -74,6 +78,14 @@ object LocalHub : FeedApi {
     private const val ACTIVE = "('new', 'started')"
     private const val ITEM = "SELECT f.*, t.status AS archive, t.profile AS archive_profile, " +
         "t.error AS archive_error FROM feed f LEFT JOIN tasks t ON t.video_id = f.video_id"
+    /** Что видно в ленте: непросмотренное с каналов, на которые подписан, и добавленное
+     *  вручную. */
+    private const val IN_FEED = "LEFT JOIN channels c ON c.channel_id = f.channel_id " +
+        "WHERE f.state IN $ACTIVE AND (f.source != 'rss' OR c.subscribed_at IS NOT NULL)"
+    /** Что видно в истории. Вышедшее до подписки (addEntries) в неё не идёт: оно встало
+     *  просмотренным в тот же миг, как попало в базу, — человек его не видел. */
+    private const val IN_HISTORY = "WHERE f.state IN ('watched', 'dismissed', 'archived') " +
+        "AND f.state_at IS NOT NULL AND NOT (f.state = 'watched' AND f.state_at = f.added_at)"
     private const val FAILED_NOTICE_DAYS = 14
     private const val DEFAULT_WARN = 70.0
 
@@ -214,8 +226,7 @@ object LocalHub : FeedApi {
     // --- лента ---------------------------------------------------------------
 
     fun items(shorts: Boolean = true): List<FeedItem> = query(
-        "$ITEM LEFT JOIN channels c ON c.channel_id = f.channel_id " +
-            "WHERE f.state IN $ACTIVE AND (f.source != 'rss' OR c.subscribed_at IS NOT NULL) " +
+        "$ITEM $IN_FEED " +
             (if (shorts) "" else "AND f.is_short = 0 ") +
             "ORDER BY f.sort_at DESC, f.video_id",
         map = ::item,
@@ -349,12 +360,8 @@ object LocalHub : FeedApi {
         )
     }
 
-    /** Вышедшее до подписки (addEntries) в историю не идёт: оно встало просмотренным
-     *  в тот же миг, как попало в базу, — человек его не видел. */
     fun historyNow(limit: Int): List<FeedItem> = query(
-        "$ITEM WHERE f.state IN ('watched', 'dismissed', 'archived') AND f.state_at IS NOT NULL " +
-            "AND NOT (f.state = 'watched' AND f.state_at = f.added_at) " +
-            "ORDER BY f.state_at DESC, f.video_id LIMIT ${limit.coerceIn(1, 500)}",
+        "$ITEM $IN_HISTORY ORDER BY f.state_at DESC, f.video_id LIMIT ${limit.coerceIn(1, 500)}",
         map = ::item,
     )
 
@@ -878,10 +885,94 @@ object LocalHub : FeedApi {
 
     fun imported(): Boolean = kv("imported_at") != null
 
-    fun counts(): Pair<Int, Int> = Pair(
-        (scalar("SELECT COUNT(*) FROM channels WHERE subscribed_at IS NOT NULL") ?: 0.0).toInt(),
-        (scalar("SELECT COUNT(*) FROM tasks WHERE status = 'queued'") ?: 0.0).toInt(),
+    /** Подписок и заданий, которые ждут отправки на ПК. */
+    fun counts(): Pair<Int, Int> =
+        count("channels WHERE subscribed_at IS NOT NULL") to count("tasks WHERE status = 'queued'")
+
+    // --- копия данных (Backup) -----------------------------------------------
+
+    /** Таблицы, которые идут в копию. */
+    private val COPIED = listOf("channels", "feed", "notes", "tags", "video_tags", "tag_aliases", "tasks", "kv")
+
+    /** Из kv — только это. Остальное там про домашний ПК: его адрес и состояние. В файле,
+     *  который кладут в облако или пересылают, им не место, а узнаются они заново. */
+    private val COPIED_KV = setOf("cutoff", "imported_at", "meta", "warn_at_percent", Backup.SAVED_AT)
+
+    /** Часть таблицы, которая идёт в копию. */
+    private fun copied(table: String): String =
+        if (table == "kv") "kv WHERE key IN (${COPIED_KV.joinToString { "'$it'" }})" else table
+
+    private fun count(from: String): Int = (scalar("SELECT COUNT(*) FROM $from") ?: 0.0).toInt()
+
+    /** Сколько чего накоплено. */
+    fun totals() = BackupFile.Totals(
+        subscriptions = count("channels WHERE subscribed_at IS NOT NULL"),
+        feed = count("feed f $IN_FEED"),
+        history = count("feed f $IN_HISTORY"),
+        downloads = count("feed WHERE state = 'someday'"),
+        notes = count("notes WHERE COALESCE(raw, '') != '' OR COALESCE(text, '') != ''"),
     )
+
+    /** Вся база разом, одним снимком: каналы, которые проверяются в это же время, копию
+     *  не разорвут. */
+    internal fun <T> snapshot(block: (BackupFile.Totals, List<BackupFile.Table>) -> T): T = transaction {
+        block(
+            totals(),
+            COPIED.map { table ->
+                BackupFile.Table(table, count(copied(table))) { row ->
+                    db.rawQuery("SELECT * FROM ${copied(table)}", null).use { c -> while (c.moveToNext()) row(c.toJson()) }
+                }
+            },
+        )
+    }
+
+    /** Меняет всё, что здесь есть, на то, что в копии. Не вышло — всё остаётся, как было. */
+    internal fun replaceWith(copy: BackupFile.Copy) = transaction {
+        for (table in COPIED) {
+            write("DELETE FROM ${copied(table)}")
+            val columns = db.rawQuery("SELECT * FROM $table LIMIT 0", null).use { it.columnNames.toSet() }
+            copy.rows(table) { row -> if (belongs(table, row)) insert(table, row, columns) }
+        }
+        // Лента теперь на телефоне: переезд с сервера поверх неё больше не нужен.
+        if (kv("imported_at") == null) setKv("imported_at", now().toString())
+    }
+
+    /** id из копии идут в адреса и в имена папок — чужому там не место. */
+    private fun belongs(table: String, row: JsonObject): Boolean {
+        fun text(column: String) = (row[column] as? JsonPrimitive)?.content.orEmpty()
+        return when (table) {
+            "channels" -> Links.isChannelId(text("channel_id"))
+            "feed", "notes", "video_tags", "tasks" -> Links.isVideoId(text("video_id"))
+            "kv" -> text("key") in COPIED_KV
+            else -> true
+        }
+    }
+
+    private fun Cursor.toJson() = JsonObject(
+        buildMap {
+            for (i in 0 until columnCount) when (getType(i)) {
+                Cursor.FIELD_TYPE_NULL -> Unit
+                Cursor.FIELD_TYPE_INTEGER -> put(getColumnName(i), JsonPrimitive(getLong(i)))
+                Cursor.FIELD_TYPE_FLOAT -> put(getColumnName(i), JsonPrimitive(getDouble(i)))
+                else -> put(getColumnName(i), JsonPrimitive(getString(i)))
+            }
+        },
+    )
+
+    /** Столбец, которого эта версия не знает, пропускается. */
+    private fun insert(table: String, row: JsonObject, columns: Set<String>) {
+        val values = ContentValues(row.size)
+        for ((column, value) in row) {
+            if (column !in columns || value !is JsonPrimitive || value is JsonNull) continue
+            val text = value.content
+            when {
+                value.isString -> values.put(column, text)
+                text.all { it.isDigit() || it == '-' } -> values.put(column, text.toLong())
+                else -> values.put(column, text.toDouble())
+            }
+        }
+        db.insertWithOnConflict(table, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
 
     // --- FeedApi: то же, что сервер ------------------------------------------
 

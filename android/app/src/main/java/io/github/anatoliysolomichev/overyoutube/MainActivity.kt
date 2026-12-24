@@ -43,6 +43,7 @@ import io.github.anatoliysolomichev.overyoutube.ui.OverYouTubeTheme
 import io.github.anatoliysolomichev.overyoutube.ui.PcScreen
 import io.github.anatoliysolomichev.overyoutube.ui.PipVideo
 import io.github.anatoliysolomichev.overyoutube.ui.PlayerScreen
+import io.github.anatoliysolomichev.overyoutube.ui.RestoreDialog
 import io.github.anatoliysolomichev.overyoutube.ui.SettingsScreen
 import io.github.anatoliysolomichev.overyoutube.ui.SomedayScreen
 import io.github.anatoliysolomichev.overyoutube.ui.TagsScreen
@@ -89,7 +90,16 @@ class MainActivity : ComponentActivity() {
             OverYouTubeTheme {
                 val vm: FeedViewModel = viewModel()
                 val transfer: TransferViewModel = viewModel()
-                LaunchedEffect(Unit) { transfer.done.collect { vm.gather() } }
+                LaunchedEffect(Unit) {
+                    transfer.done.collect { done ->
+                        if (done == TransferViewModel.Done.SUBSCRIPTIONS) {
+                            vm.gather()
+                        } else {
+                            vm.reset()
+                            vm.tell("Всё вернулось из копии")
+                        }
+                    }
+                }
                 val player by PlayerController.state.collectAsStateWithLifecycle()
                 // Сменили, где живёт лента (сервер ↔ телефон), — всё заново.
                 val serverless by AppSettings.serverless.collectAsStateWithLifecycle()
@@ -148,6 +158,7 @@ class MainActivity : ComponentActivity() {
                             "tags" -> TagsScreen(vm, onBack = { screen = "feed" })
                             "archive" -> ArchiveScreen(vm, onBack = { screen = "feed" }, initialQuery = archiveQuery)
                             "settings" -> SettingsScreen(
+                                transfer,
                                 onBack = { screen = "feed" },
                                 onOpenChannels = { channelsBack = "settings"; screen = "channels" },
                                 onOpenTakeout = { takeoutBack = "settings"; screen = "takeout" },
@@ -187,6 +198,10 @@ class MainActivity : ComponentActivity() {
                 // «В архив…» из плеера: ролик играет дальше — его досматривают,
                 // а заметку можно поправить там же («Заметка…»).
                 archiveFor?.let { item -> ArchiveDialogFor(vm, item) { archiveFor = null } }
+
+                // Выбрали копию, а на телефоне уже что-то есть, — на каком бы экране ни были.
+                val moving by transfer.state.collectAsStateWithLifecycle()
+                moving.ask?.let { RestoreDialog(it, onConfirm = transfer::confirm, onDismiss = transfer::decline) }
             }
         }
     }

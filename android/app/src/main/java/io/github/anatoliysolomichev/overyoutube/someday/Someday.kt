@@ -130,9 +130,13 @@ object Someday {
         meta(context, videoId)?.takeIf { it.complete }?.segments
 
     /** Отправили в «Загрузки»: запоминаем качество и ставим скачивание. */
-    fun add(context: Context, item: FeedItem, quality: String) {
-        val old = meta(context, item.videoId)
-        if (old == null || old.quality != quality) {
+    fun add(context: Context, item: FeedItem, quality: String) = add(context, listOf(item to quality))
+
+    /** То же для нескольких сразу: ролик → качество. Скачанное в этом качестве остаётся. */
+    fun add(context: Context, items: List<Pair<FeedItem, String>>) {
+        for ((item, quality) in items) {
+            val old = meta(context, item.videoId)
+            if (old != null && old.quality == quality) continue
             if (old != null) dir(context, item.videoId).deleteRecursively()
             write(context, Meta(item.videoId, item.title.orEmpty(), item.channelTitle.orEmpty(),
                 item.duration, quality))
