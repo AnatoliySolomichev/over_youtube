@@ -226,10 +226,17 @@ object LocalHub : FeedApi {
         return if (top == null) now else max(now, top + 1)
     }
 
-    /** Ролики из RSS. Известному обновляется только название. Новый ролик,
-     *  вышедший раньше «отсечки», встаёт сразу просмотренным: при переезде с
-     *  сервера отсечка — миг переезда (всё старше уже решено там), у новой
-     *  подписки — неделя до неё. Возвращает, сколько пришло новых. */
+    /** С какого времени ролики канала — новые: за неделю до подписки. У каналов,
+     *  приехавших с сервера, — не раньше отсечки, мига переезда: всё старше уже
+     *  решено там. Подписался потом — отсечка ни при чём, сервер канала не знал. */
+    internal fun newSince(subscribedAt: Double?, cutoff: Double): Double {
+        val week = (subscribedAt ?: 0.0) - 7 * 86_400
+        return if (subscribedAt != null && subscribedAt > cutoff) week else max(cutoff, week)
+    }
+
+    /** Ролики из RSS. Известному обновляется только название. Вышедший раньше
+     *  срока (newSince) встаёт сразу просмотренным. Возвращает, сколько пришло
+     *  новых. */
     fun addEntries(entries: List<Rss.Entry>): Int = transaction {
         val now = now()
         val cutoff = kv("cutoff")?.toDoubleOrNull() ?: 0.0
@@ -251,8 +258,7 @@ object LocalHub : FeedApi {
                 scalar("SELECT subscribed_at FROM channels WHERE channel_id = ?", e.channelId)
             }
             val published = if (e.publishedAt > 0) e.publishedAt else now
-            val from = max(cutoff, (since ?: 0.0) - 7 * 86_400)
-            val state = if (published >= from) "new" else "watched"
+            val state = if (published >= newSince(since, cutoff)) "new" else "watched"
             write(
                 "INSERT INTO feed(video_id, channel_id, channel_title, title, published_at, is_short, " +
                     "source, added_at, sort_at, state, state_at) VALUES(?, ?, ?, ?, ?, ?, 'rss', ?, ?, ?, ?)",

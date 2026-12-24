@@ -127,6 +127,8 @@ object Links {
     private val ID_RE = Regex("""[A-Za-z0-9_-]{11}""")
     private val CHANNEL_ID_RE = Regex("""UC[A-Za-z0-9_-]{22}""")
     private val CHANNEL_URL_RE = Regex("""youtube\.com/channel/(UC[A-Za-z0-9_-]{22})(?![A-Za-z0-9_-])""")
+    private val HANDLE_RE = Regex("""@[\p{L}\p{N}._·-]{2,}""")
+    private const val SITE = "https://www.youtube.com"
     private val HOSTS = setOf("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be")
 
     fun isVideoId(text: String) = ID_RE.matches(text)
@@ -139,10 +141,30 @@ object Links {
         return CHANNEL_URL_RE.find(t)?.groupValues?.get(1)
     }
 
+    /** Ссылка на канал из того, что вставили или набрали: youtube.com/@имя (и без
+     *  https://, и с хвостом /videos или ?si=…), /channel/UC…, /c/…, /user/…, само
+     *  «@имя» или id. На канал не похоже — null. */
+    fun findChannel(text: String): String? {
+        val t = text.trim()
+        if (isChannelId(t)) return "$SITE/channel/$t"
+        if (HANDLE_RE.matches(t)) return "$SITE/$t"
+        val uri = URL_RE.find(if ("://" in t) t else "https://$t")?.let { uri(it.value) } ?: return null
+        if (uri.host?.lowercase() !in HOSTS) return null
+        val parts = uri.rawPath.orEmpty().split('/').filter { it.isNotEmpty() }
+        val first = parts.firstOrNull() ?: return null
+        if (first.length > 1 && first.startsWith("@")) return "$SITE/$first"
+        val name = parts.getOrNull(1) ?: return null
+        val known = if (first == "channel") isChannelId(name) else first == "c" || first == "user"
+        return if (known) "$SITE/$first/$name" else null
+    }
+
+    /** Ссылка из текста: знаки в конце — уже не её. */
+    private fun uri(url: String): URI? =
+        runCatching { URI(url.trim().trimEnd('.', ',', ';', ':', '!', '?', ')', '»', '"', '\'')) }.getOrNull()
+
     /** id ролика из любой формы ссылки YouTube. */
     fun videoId(url: String): String? {
-        val uri = runCatching { URI(url.trim().trimEnd('.', ',', ';', ':', '!', '?', ')', '»', '"', '\'')) }.getOrNull()
-            ?: return null
+        val uri = uri(url) ?: return null
         val host = uri.host?.lowercase() ?: return null
         if (host !in HOSTS) return null
         val path = uri.path.orEmpty()

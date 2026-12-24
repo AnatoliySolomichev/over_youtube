@@ -299,7 +299,7 @@ private fun PositionLine(state: PlayerController.State) {
     val positionMs = dragMs ?: playedMs
     val duration = if (durationMs > 0) durationMs / 1000.0 else state.current?.duration?.toDouble() ?: 0.0
     Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp)) {
-        if (durationMs > 0) RedScrubber(playedMs, durationMs, onDrag = { dragMs = it })
+        if (durationMs > 0) RedScrubber(state.current?.videoId, playedMs, durationMs, onDrag = { dragMs = it })
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (duration > 0) clockPair(positionMs / 1000.0, duration) else clock(positionMs / 1000.0),

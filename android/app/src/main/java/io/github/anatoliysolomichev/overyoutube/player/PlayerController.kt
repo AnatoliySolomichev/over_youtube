@@ -35,6 +35,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -152,6 +153,11 @@ object PlayerController {
     private val _positions = MutableSharedFlow<Watched>(extraBufferCapacity = 16)
     val positions: SharedFlow<Watched> = _positions.asSharedFlow()
 
+    /** Ролик перемотали — полоса на экране переставит кружок сразу, а не через
+     *  полсекунды, когда снова посмотрит, где ролик. */
+    private val _moved = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val moved: SharedFlow<Unit> = _moved.asSharedFlow()
+
     var player: ExoPlayer? = null
         private set
 
@@ -186,6 +192,8 @@ object PlayerController {
     /** Где плеер был при прошлой проверке рекламы: пропуск — только когда
      *  ролик сам дошёл до начала отрезка, а не когда туда перемотали. */
     private var lastPosMs = -1L
+    /** Перемотали, пока ролик ещё готовился: какой и куда — оттуда он и начнётся. */
+    private var startAt: Pair<String, Long>? = null
     private var sponsorJob: Job? = null
     private var loadJob: Job? = null
     private var prefetchJob: Job? = null
@@ -365,6 +373,7 @@ object PlayerController {
         prefetchJob?.cancel()
         setSleepTimer(null)
         queue = emptyList()
+        startAt = null
         inPlayer.clear()
         player?.run { stop(); clearMediaItems() }
         _state.update { State(speed = it.speed) }
@@ -494,13 +503,28 @@ object PlayerController {
             .build()
     }
 
-    fun currentPositionSec(): Int = ((player?.currentPosition ?: 0) / 1000).toInt()
+    fun currentPositionSec(): Int = (progressMs().first / 1000).toInt()
 
-    /** Где играет и сколько длится, мс; длительность 0 — ещё не известна. */
+    /** Где играет и сколько длится, мс; длительность 0 — не известна. Ролик ещё
+     *  готовится — откуда он пойдёт: в плеере пока прежний. */
     fun progressMs(): Pair<Long, Long> {
         val exo = player ?: return 0L to 0L
-        val duration = exo.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
+        val known = (queue.getOrNull(index)?.duration ?: 0) * 1000L
+        pending()?.let { return resumeMs(it) to known }
+        val duration = exo.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: known
         return exo.currentPosition.coerceAtLeast(0) to duration
+    }
+
+    /** Перемотка полосой. Ролик ещё готовится — начнётся с этого места. */
+    fun seekTo(positionMs: Long) {
+        val item = pending()
+        if (item == null) {
+            player?.seekTo(positionMs)
+            return
+        }
+        startAt = item.videoId to positionMs
+        _moved.tryEmit(Unit)
+        (sessionPlayer as? SessionPlayer)?.refresh()
     }
 
     // --- загрузка роликов ---------------------------------------------------
@@ -613,6 +637,7 @@ object PlayerController {
     }
 
     private fun resumeMs(item: FeedItem): Long {
+        startAt?.let { (id, ms) -> if (id == item.videoId) return ms }
         val duration = item.duration ?: Int.MAX_VALUE
         return if (item.position > 5 && item.position < duration - 10) (item.position * 1000).toLong() else 0
     }
@@ -632,6 +657,7 @@ object PlayerController {
         loadJob?.cancel()
         prefetchJob?.cancel()
         prefetching = null
+        if (startAt?.first != item.videoId) startAt = null
         publish(loading = true, waiting = false)
         // Прежний ролик пропустили или выбрали другой — он замолкает сразу. Иначе,
         // не загрузись новый (YouTube просит доказать, что не робот), продолжал бы
@@ -674,6 +700,7 @@ object PlayerController {
         // могли перемотать, а при смене качества он ещё и играл.
         val here = exo.currentMediaItem?.mediaId == item.videoId
         exo.setMediaSource(built.source, if (keepPosition && here) exo.currentPosition else resumeMs(item))
+        startAt = null
         inPlayer.clear()
         inPlayer += item.videoId
         exo.prepare()
@@ -1060,6 +1087,7 @@ object PlayerController {
             newPosition: Player.PositionInfo,
             reason: Int,
         ) {
+            _moved.tryEmit(Unit)
             // Перемотали сами — в рекламу, значит, хотят её видеть.
             if (reason == Player.DISCONTINUITY_REASON_SEEK ||
                 reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT

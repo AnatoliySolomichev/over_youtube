@@ -2,6 +2,7 @@ package io.github.anatoliysolomichev.overyoutube.ui
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,22 +37,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.anatoliysolomichev.overyoutube.data.Channel
+import io.github.anatoliysolomichev.overyoutube.local.Links
 import kotlinx.coroutines.launch
 
 /**
  * «Подписки»: на что подписан — свои подписки, не YouTube. Отписаться —
  * ролики канала из ленты прячутся, но не пропадают; «Вернуть» — и они снова
- * там. Подписаться — в меню ролика или «Поделиться» каналом из YouTube.
+ * там. Подписаться — вставить ссылку на канал или @имя в поле поиска; ещё —
+ * в меню ролика и «Поделиться» каналом из YouTube.
  */
 @Composable
 fun ChannelsScreen(vm: FeedViewModel, onBack: () -> Unit) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val focus = LocalFocusManager.current
     val snackbar = remember { SnackbarHostState() }
     var filter by rememberSaveable { mutableStateOf("") }
     var actionFor by remember { mutableStateOf<Channel?>(null) }
@@ -116,17 +122,50 @@ fun ChannelsScreen(vm: FeedViewModel, onBack: () -> Unit) {
                 return@Box
             }
             val query = filter.trim().lowercase()
-            val shown = if (query.isEmpty()) channels else channels.filter { query in it.title.lowercase() }
+            val link = remember(filter) { Links.findChannel(filter) }
+            val shown = when {
+                query.isEmpty() -> channels
+                link != null -> channels.filter { it.channelId == Links.channelId(link) }
+                else -> channels.filter { query in it.title.lowercase() }
+            }
             LazyColumn(Modifier.fillMaxSize()) {
                 item(key = "filter") {
                     OutlinedTextField(
                         value = filter,
                         onValueChange = { filter = it },
-                        label = { Text("Найти канал") },
+                        label = { Text("Найти канал или вставить ссылку") },
                         singleLine = true,
                         leadingIcon = { Icon(Icons.Search, contentDescription = null) },
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                     )
+                }
+                if (shown.isEmpty()) item(key = "subscribe") {
+                    if (link != null) {
+                        Button(
+                            onClick = {
+                                focus.clearFocus()   // клавиатура закрыла бы сообщение внизу
+                                vm.subscribeTo(link) { filter = "" }
+                            },
+                            enabled = !state.subscribing,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                if (state.subscribing) "Ищу канал…"
+                                else "Подписаться на ${Uri.decode(link.substringAfterLast('/'))}",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        Text(
+                            (if (query.isEmpty()) "" else "В подписках такого нет. ") +
+                                "Чтобы подписаться, вставь сюда ссылку на канал или его @имя. Или в YouTube, " +
+                                "на странице канала: «Поделиться» → «В ленту over_youtube».",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
                 }
                 items(shown, key = { it.channelId }) { channel ->
                     Column(

@@ -61,6 +61,44 @@ class LocalTextTest {
     }
 
     @Test
+    fun channelLinks() {
+        val channel = "https://www.youtube.com/@SomeChannel"
+        for (text in listOf(
+            channel, "$channel/", "$channel/videos", "$channel?si=AbC_d-1", " $channel\n", "Смотри: $channel.",
+            "https://youtube.com/@SomeChannel?si=AbC", "https://m.youtube.com/@SomeChannel/shorts",
+            "youtube.com/@SomeChannel", "www.youtube.com/@SomeChannel", "@SomeChannel",
+        )) assertEquals(text, channel, Links.findChannel(text))
+
+        val id = "UCaaaaaaa-aaaaa_aaaaaaaa"
+        for (text in listOf(id, "https://www.youtube.com/channel/$id", "https://youtube.com/channel/$id/videos?view=0")) {
+            assertEquals(text, "https://www.youtube.com/channel/$id", Links.findChannel(text))
+            assertEquals(text, id, Links.channelId(Links.findChannel(text)!!))
+        }
+        assertEquals("https://www.youtube.com/c/Name", Links.findChannel("https://www.youtube.com/c/Name/about"))
+        assertEquals("https://www.youtube.com/user/name", Links.findChannel("https://www.youtube.com/user/name"))
+        assertEquals("https://www.youtube.com/@%D0%98%D0%BC%D1%8F", Links.findChannel("https://www.youtube.com/@%D0%98%D0%BC%D1%8F?si=1"))
+
+        for (text in listOf(
+            "", "@", "@a", "Канал", "Некий канал", "почта a@example.com", "https://youtu.be/7jR3QgUGPcQ?si=abc",
+            "https://www.youtube.com/watch?v=7jR3QgUGPcQ&ab_channel=Name", "https://www.youtube.com/shorts/7jR3QgUGPcQ",
+            "https://www.youtube.com", "https://www.youtube.com/channel/", "https://www.youtube.com/channel/UCкороткий",
+            "https://www.youtube.com/feed/subscriptions", "https://example.com/@SomeChannel",
+        )) assertNull(text, Links.findChannel(text))
+    }
+
+    @Test
+    fun newChannelShowsLastWeek() {
+        val day = 86_400.0
+        val moved = 100 * day
+        // Переехал с сервера: всё, что вышло до переезда, уже решено там.
+        assertEquals(moved, LocalHub.newSince(subscribedAt = 10 * day, cutoff = moved), 0.0)
+        // Подписался уже на телефоне, хоть через час после переезда, — неделя до подписки.
+        assertEquals(moved + 3600 - 7 * day, LocalHub.newSince(moved + 3600, moved), 0.0)
+        // Сервера не было вовсе.
+        assertEquals(93 * day, LocalHub.newSince(100 * day, cutoff = 0.0), 0.0)
+    }
+
+    @Test
     fun parseRss() {
         val xml = """<?xml version="1.0" encoding="UTF-8"?>
             <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">

@@ -27,6 +27,8 @@ import io.github.anatoliysolomichev.overyoutube.data.StateBody
 import io.github.anatoliysolomichev.overyoutube.player.PcLink
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import io.github.anatoliysolomichev.overyoutube.someday.Someday
+import io.github.anatoliysolomichev.overyoutube.subscribeByLink
+import io.github.anatoliysolomichev.overyoutube.subscribedText
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -64,6 +66,8 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         val archive: ArchiveOverview? = null,
         /** Подписки; null — ещё не загружены. */
         val channels: List<Channel>? = null,
+        /** Канал по ссылке ищется у YouTube. */
+        val subscribing: Boolean = false,
     ) {
         /** На какие каналы подписан — для «Подписаться» / «Отписаться» в меню. */
         val subscribed: Set<String> get() = channels.orEmpty().mapTo(HashSet()) { it.channelId }
@@ -189,13 +193,28 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val added = Api.feed.subscribe(SubscribeBody(channelId = channelId, title = title)).added
-                _events.emit(Event.Message(
-                    if (added) "Подписка: ${title.ifEmpty { channelId }} — ролики появятся с обходом"
-                    else "Уже подписан: ${title.ifEmpty { channelId }}"
-                ))
+                _events.emit(Event.Message(subscribedText(title.ifEmpty { channelId }, added)))
                 loadChannels()
             } catch (e: Exception) {
                 _events.emit(Event.Message(Api.describe(e)))
+            }
+        }
+    }
+
+    /** Подписка по ссылке или @имени — с экрана «Подписки». */
+    fun subscribeTo(link: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(subscribing = true) }
+            try {
+                val message = subscribeByLink(link)
+                onDone()
+                loadChannels()
+                _events.emit(Event.Message(message))
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _events.emit(Event.Message(Api.describe(e)))
+            } finally {
+                _state.update { it.copy(subscribing = false) }
             }
         }
     }

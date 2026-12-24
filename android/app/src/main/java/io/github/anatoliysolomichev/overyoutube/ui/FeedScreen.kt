@@ -99,13 +99,14 @@ fun FeedScreen(
     var somedayFor by remember { mutableStateOf<FeedItem?>(null) }
     var overflow by remember { mutableStateOf(false) }
 
-    // Свежая лента при каждом возвращении в приложение.
+    // Свежая лента при каждом возвращении в приложение. И подписки — для
+    // «Подписаться / Отписаться» в меню ролика: подписаться могли и из YouTube,
+    // через «Поделиться».
     LifecycleResumeEffect(Unit) {
         vm.load()
+        vm.loadChannels()
         onPauseOrDispose { }
     }
-    // Подписки — для «Подписаться / Отписаться» в меню ролика.
-    LaunchedEffect(Unit) { if (vm.state.value.channels == null) vm.loadChannels() }
 
     LaunchedEffect(Unit) {
         vm.events.collect { event ->

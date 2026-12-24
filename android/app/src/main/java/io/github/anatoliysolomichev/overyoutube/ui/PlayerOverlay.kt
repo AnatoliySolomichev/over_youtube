@@ -6,9 +6,12 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -33,19 +36,22 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
-import java.util.Locale
 import androidx.compose.ui.unit.dp
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
+import java.util.Locale
 import kotlinx.coroutines.delay
 
-/** Где ролик и сколько длится, мс; обновляется дважды в секунду. */
+/** Где ролик и сколько длится, мс; обновляется дважды в секунду, а перемотали —
+ *  сразу: иначе кружок на полосе успевал отскочить на прежнее место. */
 @Composable
 internal fun rememberProgress(videoId: String?): Pair<Long, Long> {
     var progress by remember { mutableStateOf(PlayerController.progressMs()) }
@@ -55,6 +61,7 @@ internal fun rememberProgress(videoId: String?): Pair<Long, Long> {
             delay(500)
         }
     }
+    LaunchedEffect(Unit) { PlayerController.moved.collect { progress = PlayerController.progressMs() } }
     return progress
 }
 
@@ -77,6 +84,7 @@ internal fun PlayerOverlay(
 ) {
     var controls by remember { mutableStateOf(false) }
     var qualityOpen by remember { mutableStateOf(false) }
+    var scrubbing by remember { mutableStateOf(false) }
     // Когда пальцы последний раз меняли увеличение — плашка «2,5×» видна, пока щиплешь.
     var pinchAt by remember { mutableLongStateOf(0L) }
     var pinchShown by remember { mutableStateOf(false) }
@@ -86,9 +94,10 @@ internal fun PlayerOverlay(
     var fast by remember { mutableStateOf(false) }
     var dragY by remember { mutableFloatStateOf(0f) }
 
-    // Кнопки сами прячутся через 3 секунды, пока идёт видео (и не открыто меню качества).
-    LaunchedEffect(controls, state.isPlaying, qualityOpen) {
-        if (controls && state.isPlaying && !qualityOpen) {
+    // Кнопки сами прячутся через 3 секунды, пока идёт видео (и не открыто меню
+    // качества, и палец не на полосе: она исчезла бы из-под него без перемотки).
+    LaunchedEffect(controls, state.isPlaying, qualityOpen, scrubbing) {
+        if (controls && state.isPlaying && !qualityOpen && !scrubbing) {
             delay(3_000)
             controls = false
         }
@@ -233,14 +242,11 @@ internal fun PlayerOverlay(
                 }
                 if (fullscreen) {
                     // Во весь экран полоса — внизу кадра, вместе с кнопками.
-                    Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                        val (position, duration) = rememberProgress(state.current?.videoId)
-                        if (duration > 0) {
-                            Text(clockPair(position / 1000.0, duration / 1000.0), color = Color.White,
-                                style = MaterialTheme.typography.labelMedium)
-                            RedScrubber(position, duration, onDark = true)
-                        }
-                    }
+                    FullscreenPosition(
+                        state.current?.videoId,
+                        onScrub = { scrubbing = it },
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
                 }
             }
         }
@@ -299,45 +305,71 @@ private fun RoundButton(icon: androidx.compose.ui.graphics.vector.ImageVector, t
     }
 }
 
+/** Время и полоса ролика внизу кадра. onScrub — палец на полосе. */
+@Composable
+private fun FullscreenPosition(videoId: String?, onScrub: (Boolean) -> Unit, modifier: Modifier = Modifier) {
+    val (playedMs, durationMs) = rememberProgress(videoId)
+    if (durationMs <= 0) return
+    // Тянут полосу — время показывает, куда перемотается.
+    var dragMs by remember { mutableStateOf<Long?>(null) }
+    Column(modifier.fillMaxWidth()) {
+        Text(
+            clockPair((dragMs ?: playedMs) / 1000.0, durationMs / 1000.0),
+            color = Color.White,
+            style = MaterialTheme.typography.labelMedium,
+        )
+        RedScrubber(videoId, playedMs, durationMs, onDark = true, onDrag = { dragMs = it; onScrub(it != null) })
+    }
+}
+
 /**
  * Красная полоса ролика, как у YouTube: просмотренное — красным, кружок
- * тянется. Касание или протяжка — перемотка туда. Одна на экран: своих
- * полос плеер больше не рисует.
+ * тянется. Коснулся — кружок сразу под пальцем, отпустил — перемотка туда.
+ * onDrag — куда она будет, пока палец на полосе; отпустил — null. Одна на
+ * экран: своих полос плеер больше не рисует.
  */
 @Composable
-internal fun RedScrubber(positionMs: Long, durationMs: Long, onDark: Boolean = false, onDrag: ((Long?) -> Unit)? = null) {
-    var dragFraction by remember { mutableStateOf<Float?>(null) }
-    val fraction = dragFraction ?: if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+internal fun RedScrubber(
+    videoId: String?,
+    positionMs: Long,
+    durationMs: Long,
+    onDark: Boolean = false,
+    onDrag: ((Long?) -> Unit)? = null,
+) {
+    // Где палец, доля полосы; null — её не трогают.
+    var finger by remember { mutableStateOf<Float?>(null) }
+    // Точную длительность плеер узнаёт, уже начав играть, — жест это не прерывает.
+    val length by rememberUpdatedState(durationMs)
+    val fraction = finger ?: if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
     val track = if (onDark) Color.White.copy(alpha = 0.35f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f)
-    fun seek(f: Float) {
-        if (durationMs > 0) PlayerController.player?.seekTo((f.coerceIn(0f, 1f) * durationMs).toLong())
-    }
     Canvas(
         Modifier.fillMaxWidth().height(22.dp)
-            .pointerInput(durationMs) {
-                detectTapGestures { offset -> seek(offset.x / size.width) }
-            }
-            .pointerInput(durationMs) {
-                detectHorizontalDragGestures(
-                    onDragStart = { offset ->
-                        dragFraction = (offset.x / size.width).coerceIn(0f, 1f)
-                        onDrag?.invoke((dragFraction!! * durationMs).toLong())
-                    },
-                    onHorizontalDrag = { change, amount ->
-                        change.consume()
-                        dragFraction = ((dragFraction ?: fraction) + amount / size.width).coerceIn(0f, 1f)
-                        onDrag?.invoke((dragFraction!! * durationMs).toLong())
-                    },
-                    onDragEnd = {
-                        dragFraction?.let(::seek)
-                        dragFraction = null
-                        onDrag?.invoke(null)
-                    },
-                    onDragCancel = {
-                        dragFraction = null
-                        onDrag?.invoke(null)
-                    },
-                )
+            .pointerInput(videoId) {
+                fun moveTo(x: Float?) {
+                    finger = x?.let { (it / size.width).coerceIn(0f, 1f) }
+                    onDrag?.invoke(finger?.let { (it * length).toLong() })
+                }
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    down.consume()
+                    try {
+                        moveTo(down.position.x)
+                        val drag = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
+                            change.consume()
+                            moveTo(change.position.x)
+                        }
+                        val released = if (drag != null) {
+                            horizontalDrag(drag.id) { it.consume(); moveTo(it.position.x) }
+                        } else {
+                            // Не сдвинули — это нажатие. Палец ещё на экране — жест
+                            // забрал свайп вниз: перематывать нечего.
+                            currentEvent.changes.all { it.changedToUp() }
+                        }
+                        if (released) finger?.let { PlayerController.seekTo((it * length).toLong()) }
+                    } finally {
+                        moveTo(null)
+                    }
+                }
             },
     ) {
         val y = size.height / 2
@@ -345,6 +377,6 @@ internal fun RedScrubber(positionMs: Long, durationMs: Long, onDark: Boolean = f
         drawLine(track, Offset(0f, y), Offset(size.width, y), strokeWidth = stroke, cap = StrokeCap.Round)
         val x = size.width * fraction
         drawLine(YOUTUBE_RED, Offset(0f, y), Offset(x, y), strokeWidth = stroke, cap = StrokeCap.Round)
-        drawCircle(YOUTUBE_RED, radius = (if (dragFraction != null) 8.dp else 6.dp).toPx(), center = Offset(x, y))
+        drawCircle(YOUTUBE_RED, radius = (if (finger != null) 8.dp else 6.dp).toPx(), center = Offset(x, y))
     }
 }

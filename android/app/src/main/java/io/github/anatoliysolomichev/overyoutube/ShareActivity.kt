@@ -7,12 +7,8 @@ import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import io.github.anatoliysolomichev.overyoutube.data.AddBody
 import io.github.anatoliysolomichev.overyoutube.data.Api
-import io.github.anatoliysolomichev.overyoutube.data.SubscribeBody
 import io.github.anatoliysolomichev.overyoutube.local.Links
-import io.github.anatoliysolomichev.overyoutube.youtube.YouTube
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import retrofit2.HttpException
 
 /**
@@ -31,14 +27,9 @@ class ShareActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             val message = try {
-                if (Links.videoId(url) == null && isChannel(url)) {
-                    // /channel/UC… — id уже в ссылке, название придёт с RSS; /@имя —
-                    // узнаём у YouTube.
-                    val (id, name) = Links.channelId(url)?.let { it to "" }
-                        ?: withContext(Dispatchers.IO) { YouTube.channel(url) }
-                    val added = Api.feed.subscribe(SubscribeBody(channelId = id, title = name)).added
-                    val who = name.ifEmpty { "канал" }
-                    if (added) "Подписка: $who — ролики появятся с обходом" else "Уже подписан: $who"
+                val channel = Links.findChannel(url)
+                if (channel != null) {
+                    subscribeByLink(channel, nameLimit = 20)
                 } else {
                     val item = Api.feed.add(AddBody(url = url))
                     if (item.title.isNullOrBlank()) "Ролик в ленте наверху"
@@ -52,9 +43,6 @@ class ShareActivity : ComponentActivity() {
             done(message)
         }
     }
-
-    private fun isChannel(url: String): Boolean =
-        "youtube.com/" in url && listOf("/@", "/channel/", "/c/", "/user/").any { it in url }
 
     private fun done(message: String) {
         Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
