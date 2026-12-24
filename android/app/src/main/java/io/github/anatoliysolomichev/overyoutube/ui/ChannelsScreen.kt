@@ -18,6 +18,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
@@ -42,6 +43,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.anatoliysolomichev.overyoutube.AppSettings
 import io.github.anatoliysolomichev.overyoutube.data.Channel
 import io.github.anatoliysolomichev.overyoutube.local.Links
 import kotlinx.coroutines.launch
@@ -53,7 +55,7 @@ import kotlinx.coroutines.launch
  * в меню ролика и «Поделиться» каналом из YouTube.
  */
 @Composable
-fun ChannelsScreen(vm: FeedViewModel, onBack: () -> Unit) {
+fun ChannelsScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenTakeout: () -> Unit) {
     val state by vm.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val focus = LocalFocusManager.current
@@ -98,9 +100,10 @@ fun ChannelsScreen(vm: FeedViewModel, onBack: () -> Unit) {
                 title = {
                     Column {
                         Text("Подписки")
-                        if (channels != null) {
+                        if (!channels.isNullOrEmpty()) {
+                            val failed = channels.count { it.failCount > 0 }
                             Text(
-                                "${channels.size} · с ошибками RSS: ${channels.count { it.failCount > 0 }}",
+                                "каналов: ${channels.size}" + if (failed > 0) " · с ошибками: $failed" else "",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -165,6 +168,13 @@ fun ChannelsScreen(vm: FeedViewModel, onBack: () -> Unit) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                         )
+                        // Подписок нет вовсе — перенести их разом проще, чем по одной.
+                        if (channels.isEmpty() && AppSettings.serverless.value) {
+                            OutlinedButton(
+                                onClick = onOpenTakeout,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                            ) { Text("Перенести все из YouTube…") }
+                        }
                     }
                 }
                 items(shown, key = { it.channelId }) { channel ->
@@ -180,7 +190,7 @@ fun ChannelsScreen(vm: FeedViewModel, onBack: () -> Unit) {
                         )
                         val parts = listOfNotNull(
                             "непросмотренных: ${channel.unwatched}".takeIf { channel.unwatched > 0 },
-                            channel.error?.let { "RSS: $it" },
+                            channel.error?.let { "не проверился: $it" },
                         )
                         if (parts.isNotEmpty()) {
                             Text(

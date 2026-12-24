@@ -1,6 +1,7 @@
 package io.github.anatoliysolomichev.overyoutube
 
 import android.content.Context
+import io.github.anatoliysolomichev.overyoutube.local.PcAgent
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,6 +35,15 @@ object AppSettings {
     /** Таймер сна «Своё время…»: что подставить в поле сначала. */
     const val DEFAULT_SLEEP_CUSTOM = 60
 
+    /** Есть ли у сборки свой сервер (overyoutube.server в local.properties). Нет —
+     *  сборка для друзей или из чистого репозитория: лента живёт только на
+     *  телефоне, и выбирать не из чего. */
+    val hasServer: Boolean = BuildConfig.SERVER_URL.isNotEmpty()
+
+    /** Есть ли куда архивировать: серверу или, без него, своему ПК. Некуда —
+     *  приложение про архив, заметки и теги не заикается. */
+    val hasArchive: Boolean get() = !serverless.value || PcAgent.configured
+
     private const val KEY_SCREEN_ON = "screen_on_minutes"
     private const val KEY_PAUSE_SCREEN = "pause_screen_seconds"
     private const val KEY_SERVERLESS = "serverless"
@@ -43,14 +53,14 @@ object AppSettings {
 
     private val _screenOn = MutableStateFlow(DEFAULT_SCREEN_ON)
     private val _pauseScreen = MutableStateFlow(DEFAULT_PAUSE_SCREEN)
-    private val _serverless = MutableStateFlow(false)
+    private val _serverless = MutableStateFlow(!hasServer)
     private val _playQuality = MutableStateFlow(DEFAULT_PLAY_QUALITY)
     private val _downloadQuality = MutableStateFlow(DEFAULT_DOWNLOAD_QUALITY)
     private val _sleepCustom = MutableStateFlow(DEFAULT_SLEEP_CUSTOM)
 
-    /** Лента живёт на телефоне, без сервера (с 0.8, на пробу): подписки,
-     *  отметки, заметки — здесь, RSS проверяет сам телефон, архив уходит на
-     *  ПК по Wi-Fi. false — как раньше, через сервер. */
+    /** Лента живёт на телефоне, без сервера (с 0.8): подписки, отметки,
+     *  заметки — здесь, RSS проверяет сам телефон, архив уходит на ПК по Wi-Fi.
+     *  false — через сервер; у сборки без сервера (hasServer) — всегда true. */
     val serverless: StateFlow<Boolean> = _serverless.asStateFlow()
 
     /** Сколько минут без касаний экран не гаснет, пока идёт видео. Потом
@@ -79,7 +89,7 @@ object AppSettings {
         val prefs = prefs(context)
         _screenOn.value = prefs.getInt(KEY_SCREEN_ON, DEFAULT_SCREEN_ON)
         _pauseScreen.value = prefs.getInt(KEY_PAUSE_SCREEN, DEFAULT_PAUSE_SCREEN)
-        _serverless.value = prefs.getBoolean(KEY_SERVERLESS, false)
+        _serverless.value = !hasServer || prefs.getBoolean(KEY_SERVERLESS, false)
         _playQuality.value = prefs.getInt(KEY_PLAY_QUALITY, DEFAULT_PLAY_QUALITY)
         _downloadQuality.value = prefs.getString(KEY_DOWNLOAD_QUALITY, null) ?: DEFAULT_DOWNLOAD_QUALITY
         _sleepCustom.value = prefs.getInt(KEY_SLEEP_CUSTOM, DEFAULT_SLEEP_CUSTOM)
@@ -87,7 +97,7 @@ object AppSettings {
 
     fun setServerless(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean(KEY_SERVERLESS, on).apply()
-        _serverless.value = on
+        _serverless.value = on || !hasServer
     }
 
     fun setScreenOn(context: Context, minutes: Int) {

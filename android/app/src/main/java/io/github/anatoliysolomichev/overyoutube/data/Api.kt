@@ -414,7 +414,7 @@ object Api {
             in 500..599 -> "Сервер не отвечает (${error.code()})"
             else -> "Сервер ответил ошибкой ${error.code()}"
         }
-        is IOException -> "Нет связи с сервером"
+        is IOException -> if (AppSettings.serverless.value) "Нет связи" else "Нет связи с сервером"
         else -> error.message ?: error.javaClass.simpleName
     }
 }

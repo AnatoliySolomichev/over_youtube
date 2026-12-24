@@ -46,6 +46,8 @@ import io.github.anatoliysolomichev.overyoutube.ui.PlayerScreen
 import io.github.anatoliysolomichev.overyoutube.ui.SettingsScreen
 import io.github.anatoliysolomichev.overyoutube.ui.SomedayScreen
 import io.github.anatoliysolomichev.overyoutube.ui.TagsScreen
+import io.github.anatoliysolomichev.overyoutube.ui.TakeoutScreen
+import io.github.anatoliysolomichev.overyoutube.ui.TransferViewModel
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
@@ -86,6 +88,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             OverYouTubeTheme {
                 val vm: FeedViewModel = viewModel()
+                val transfer: TransferViewModel = viewModel()
+                LaunchedEffect(Unit) { transfer.done.collect { vm.gather() } }
                 val player by PlayerController.state.collectAsStateWithLifecycle()
                 // Сменили, где живёт лента (сервер ↔ телефон), — всё заново.
                 val serverless by AppSettings.serverless.collectAsStateWithLifecycle()
@@ -97,6 +101,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 var channelsBack by rememberSaveable { mutableStateOf("feed") }
+                var takeoutBack by rememberSaveable { mutableStateOf("settings") }
                 var screen by rememberSaveable { mutableStateOf("feed") }
                 // Куда вернуться из плеера: в ленту, на «На ПК», в историю, в «Загрузки».
                 var playerBack by rememberSaveable { mutableStateOf("feed") }
@@ -145,8 +150,14 @@ class MainActivity : ComponentActivity() {
                             "settings" -> SettingsScreen(
                                 onBack = { screen = "feed" },
                                 onOpenChannels = { channelsBack = "settings"; screen = "channels" },
+                                onOpenTakeout = { takeoutBack = "settings"; screen = "takeout" },
                             )
-                            "channels" -> ChannelsScreen(vm, onBack = { screen = channelsBack })
+                            "channels" -> ChannelsScreen(
+                                vm,
+                                onBack = { screen = channelsBack },
+                                onOpenTakeout = { takeoutBack = "channels"; screen = "takeout" },
+                            )
+                            "takeout" -> TakeoutScreen(transfer, onBack = { screen = takeoutBack })
                             "player" -> PlayerScreen(
                                 vm,
                                 onBack = { screen = playerBack },
@@ -154,6 +165,7 @@ class MainActivity : ComponentActivity() {
                             )
                             else -> FeedScreen(
                                 vm,
+                                transfer,
                                 onOpenPc = { screen = "pc" },
                                 onOpenPlayer = { openPlayerFrom("feed") },
                                 onOpenHistory = { screen = "history" },

@@ -11,9 +11,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import io.github.anatoliysolomichev.overyoutube.data.Api
 import io.github.anatoliysolomichev.overyoutube.data.Note
-import java.io.BufferedReader
 import java.util.concurrent.TimeUnit
-import java.util.zip.ZipInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -73,60 +71,15 @@ object ServerImport {
     }
 }
 
-/**
- * Подписки из Google Takeout (zip) прямо на телефоне — для того, у кого нет
- * своего сервера. Таблица подписок узнаётся по содержимому: папки в выгрузке
- * названы на языке аккаунта.
- */
+/** Подписки из архива Google (Takeout) прямо на телефоне — серверу и ПК тут делать нечего. */
 object TakeoutImport {
-    /** id канала → название. */
-    internal fun parseSubscriptions(csv: String): Map<String, String> {
-        val found = LinkedHashMap<String, String>()
-        for (line in csv.lineSequence()) {
-            val cells = splitCsv(line)
-            if (cells.size < 2 || "youtube.com/channel/" !in cells[1]) continue
-            val id = Links.channelId(cells[0]) ?: continue
-            found[id] = cells.getOrNull(2)?.trim().orEmpty()
-        }
-        return found
-    }
-
-    private fun splitCsv(line: String): List<String> {
-        val out = mutableListOf<String>()
-        val cell = StringBuilder()
-        var quoted = false
-        var i = 0
-        while (i < line.length) {
-            val ch = line[i]
-            when {
-                ch == '"' && quoted && i + 1 < line.length && line[i + 1] == '"' -> { cell.append('"'); i++ }
-                ch == '"' -> quoted = !quoted
-                ch == ',' && !quoted -> { out += cell.toString(); cell.clear() }
-                else -> cell.append(ch)
-            }
-            i++
-        }
-        out += cell.toString()
-        return out
-    }
-
-    /** Подписывает на каналы из выгрузки. Возвращает (новых, всего в выгрузке). */
+    /** Подписывает на каналы из файла. Возвращает (новых, всего в файле). Ролики
+     *  приносит обход: он начинается сразу, за последнюю неделю — в ленту. */
     suspend fun run(context: Context, uri: Uri): Pair<Int, Int> = withContext(Dispatchers.IO) {
-        val found = LinkedHashMap<String, String>()
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            ZipInputStream(input.buffered()).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    if (entry.isDirectory || !entry.name.endsWith(".csv", ignoreCase = true)) continue
-                    val text = BufferedReader(zip.reader(Charsets.UTF_8)).readText()
-                    found += parseSubscriptions(text)
-                }
-            }
-        } ?: throw LocalHub.Failure("Файл не открылся")
-        if (found.isEmpty()) throw LocalHub.Failure("В выгрузке нет подписок — нужен zip из Google Takeout с «YouTube»")
-        var added = 0
-        for ((id, title) in found) if (LocalHub.subscribeNow(id, title, "takeout")) added++
-        LocalRefresher.start(all = true)
+        val found = (context.contentResolver.openInputStream(uri) ?: throw LocalHub.Failure("Файл не открылся"))
+            .use(PickedFile::subscriptions)
+        val added = LocalHub.subscribeAll(found, "takeout")
+        LocalRefresher.start(all = true, queued = true)
         added to found.size
     }
 }

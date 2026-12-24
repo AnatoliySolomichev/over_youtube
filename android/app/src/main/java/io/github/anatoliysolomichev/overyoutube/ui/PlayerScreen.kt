@@ -70,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import io.github.anatoliysolomichev.overyoutube.AppSettings
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import kotlinx.coroutines.delay
@@ -214,9 +215,11 @@ fun PlayerScreen(vm: FeedViewModel, onBack: () -> Unit, onArchive: (FeedItem) ->
                 OutlinedButton(onClick = { PlayerController.skip() }, enabled = item != null,
                     contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Удалить") }
                 // В архив — и смотрим дальше; потом там же правится заметка.
-                OutlinedButton(onClick = { item?.let(onArchive) }, enabled = item != null,
-                    contentPadding = PaddingValues(horizontal = 12.dp)) {
-                    Text(if (item?.inArchive == true) "Заметка…" else "В архив…")
+                if (AppSettings.hasArchive) {
+                    OutlinedButton(onClick = { item?.let(onArchive) }, enabled = item != null,
+                        contentPadding = PaddingValues(horizontal = 12.dp)) {
+                        Text(if (item?.inArchive == true) "Заметка…" else "В архив…")
+                    }
                 }
                 OutlinedButton(
                     onClick = {

@@ -13,6 +13,8 @@ import io.github.anatoliysolomichev.overyoutube.data.CacheResponse
 import io.github.anatoliysolomichev.overyoutube.data.Channel
 import io.github.anatoliysolomichev.overyoutube.data.FeedResponse
 import io.github.anatoliysolomichev.overyoutube.data.SubscribeBody
+import io.github.anatoliysolomichev.overyoutube.local.LocalHub
+import io.github.anatoliysolomichev.overyoutube.local.LocalRefresher
 import io.github.anatoliysolomichev.overyoutube.local.PcAgent
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.data.MergeBody
@@ -48,6 +50,9 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         val loading: Boolean = true,
         /** Потянули ленту вниз — сервер обходит каналы. */
         val refreshing: Boolean = false,
+        /** Лента собирается впервые (подписки только что перенесли): пока каналы
+         *  проверяются, видно ход, а не список, который растёт и сдвигается. */
+        val gathering: Boolean = false,
         val error: String? = null,
         /** Ролики, появившиеся с прошлой загрузки, — для плашки «↑ N новых». */
         val fresh: Set<String> = emptySet(),
@@ -121,6 +126,9 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         loadJob = viewModelScope.launch {
             val local = AppSettings.serverless.value
             if (pulled) _state.update { it.copy(refreshing = true) }
+            if (local && _state.value.items.isEmpty() && LocalHub.neverGathered()) {
+                _state.update { it.copy(gathering = true) }
+            }
             // Без сервера каналы проверяет сам телефон: при каждом открытии — те,
             // кому пора; потянул ленту — все сразу.
             if (pulled || local) runCatching { Api.feed.refresh(all = if (pulled) 1 else null) }
@@ -130,12 +138,45 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
             // Обход идёт в фоне: новое подтягиваем, пока он не кончится.
             var waited = 0
             while (response?.refreshing == true && waited < 180) {
-                delay(3_000)
-                waited += 3
+                // Первую ленту ждут, глядя на экран, — спрашиваем чаще.
+                val pause = if (_state.value.gathering) 1 else 3
+                delay(pause * 1_000L)
+                waited += pause
+                val checked = !LocalRefresher.checking.value
                 response = fetch(pulled)
+                if (checked) gathered()
             }
-            if (pulled) _state.update { it.copy(refreshing = false) }
+            gathered()
+            if (pulled) {
+                _state.update { it.copy(refreshing = false) }
+                if (local) tellTrouble()
+            }
         }
+    }
+
+    /** Подписки перенесены из файла, и обход уже идёт — собираем ленту. */
+    fun gather() {
+        _state.update { it.copy(gathering = it.items.isEmpty()) }
+        loadChannels()
+        load()
+    }
+
+    /** Каналы проверены — показываем, что собралось. Всё это — первая лента, а не «новое». */
+    private suspend fun gathered() {
+        if (!_state.value.gathering) return
+        _state.update { it.copy(gathering = false, fresh = emptySet()) }
+        tellTrouble()
+    }
+
+    /** Новых роликов ждали, а проверка не удалась — говорим; сам телефон проверяет
+     *  каналы молча. Пустая лента скажет сама: там для этого весь экран. */
+    private suspend fun tellTrouble() {
+        if (_state.value.items.isEmpty()) return
+        val text = when (LocalRefresher.trouble.value ?: return) {
+            LocalRefresher.Trouble.OFFLINE -> "Нет связи с YouTube: каналы не проверены"
+            LocalRefresher.Trouble.REFUSED -> "YouTube не отдал ни одного канала, попробуй позже"
+        }
+        _events.emit(Event.Message(text))
     }
 
     /** Режим сменился (сервер ↔ телефон): всё заново. */

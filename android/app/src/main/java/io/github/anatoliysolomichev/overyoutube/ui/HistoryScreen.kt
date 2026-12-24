@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.anatoliysolomichev.overyoutube.AppSettings
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import kotlinx.coroutines.launch
@@ -108,6 +109,7 @@ fun HistoryScreen(vm: FeedViewModel, onBack: () -> Unit, onOpenPlayer: () -> Uni
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             for ((key, label) in HISTORY_FILTERS) {
+                                if (key == "archive" && !AppSettings.hasArchive) continue
                                 FilterChip(selected = filter == key, onClick = { filter = key }, label = { Text(label) })
                             }
                         }

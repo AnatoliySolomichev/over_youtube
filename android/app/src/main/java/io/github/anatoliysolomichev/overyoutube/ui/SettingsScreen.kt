@@ -1,8 +1,6 @@
 package io.github.anatoliysolomichev.overyoutube.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -47,17 +45,17 @@ import io.github.anatoliysolomichev.overyoutube.data.Api
 import io.github.anatoliysolomichev.overyoutube.local.LocalHub
 import io.github.anatoliysolomichev.overyoutube.local.PcAgent
 import io.github.anatoliysolomichev.overyoutube.local.ServerImport
-import io.github.anatoliysolomichev.overyoutube.local.TakeoutImport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Настройки: где живёт лента (сервер или телефон), качество видео, сколько
- * экран не гаснет при видео и на паузе, подписки.
+ * Настройки: где живёт лента (сервер или телефон — если у сборки есть сервер),
+ * подписки, архив на ПК, качество видео, сколько экран не гаснет при видео и
+ * на паузе.
  */
 @Composable
-fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit) {
+fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit, onOpenTakeout: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val screenOn by AppSettings.screenOn.collectAsStateWithLifecycle()
@@ -68,31 +66,18 @@ fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit) {
     var message by remember { mutableStateOf<String?>(null) }
     var askImport by remember { mutableStateOf(false) }
     var pcLine by remember { mutableStateOf("") }
+    var subscriptions by remember { mutableStateOf<Int?>(null) }
     var checks by remember { mutableIntStateOf(0) }
     BackHandler(onBack = onBack)
 
     // Что с ПК, когда лента на телефоне: нашёлся ли дома и что ждёт отправки.
     LaunchedEffect(serverless, checks) {
         if (!serverless) return@LaunchedEffect
+        subscriptions = withContext(Dispatchers.IO) { LocalHub.counts().first }
         pcLine = pcSummary()
         if (checks > 0) {
             PcAgent.sync(context)
             pcLine = pcSummary()
-        }
-    }
-
-    val takeout = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        scope.launch {
-            busy = "Читаю выгрузку…"
-            message = try {
-                val (added, total) = TakeoutImport.run(context, uri)
-                "Подписок в выгрузке: $total, новых: $added. Ролики появятся с обходом — " +
-                    "вышедшие за последнюю неделю."
-            } catch (e: Exception) {
-                Api.describe(e)
-            }
-            busy = null
         }
     }
 
@@ -110,58 +95,67 @@ fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit) {
             Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
-            Text("Где живёт лента", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
-            Choice("На сервере", selected = !serverless, enabled = busy == null) {
-                AppSettings.setServerless(context, false)
+            // У сборки без сервера выбирать не из чего.
+            if (AppSettings.hasServer) {
+                Text("Где живёт лента", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                Choice("На сервере", selected = !serverless, enabled = busy == null) {
+                    AppSettings.setServerless(context, false)
+                }
+                Choice("На телефоне, без сервера", selected = serverless, enabled = busy == null) {
+                    if (LocalHub.imported()) AppSettings.setServerless(context, true) else askImport = true
+                }
+                Hint(
+                    if (serverless) {
+                        "Подписки, отметки, заметки и теги — на телефоне. Каналы телефон проверяет " +
+                            "сам: живые — раз в полчаса, затихшие — реже; потянул ленту — все сразу. Сервер " +
+                            "не тронут: вернуться можно, но отметки и заметки этих дней туда сами не попадут."
+                    } else {
+                        "Лента, отметки и заметки — на сервере: он проверяет каналы круглосуточно и " +
+                            "держит очередь архива, пока ПК выключен."
+                    },
+                )
+                busy?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, style = MaterialTheme.typography.bodyMedium)
+                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
+                }
+                message?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                }
+                HorizontalDivider(Modifier.padding(vertical = 16.dp))
             }
-            Choice("На телефоне, без сервера (проба)", selected = serverless, enabled = busy == null) {
-                if (LocalHub.imported()) AppSettings.setServerless(context, true) else askImport = true
-            }
+
             Text(
-                if (serverless) {
-                    "Подписки, отметки, заметки и теги — на телефоне. Каналы телефон проверяет " +
-                        "сам: живые — раз в полчаса, затихшие — реже; потянул ленту — все сразу. " +
-                        "«В архив» и правки заметок уходят на ПК по Wi-Fi, когда ты дома. Сервер " +
-                        "не тронут: вернуться можно, но отметки и заметки этих дней туда сами не попадут."
-                } else {
-                    "Лента, отметки и заметки — на сервере: он проверяет каналы круглосуточно и " +
-                        "держит очередь архива, пока ПК выключен."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                "Подписки" + (subscriptions?.takeIf { serverless }?.let { ": $it" } ?: ""),
+                style = MaterialTheme.typography.titleMedium,
             )
-            if (serverless) {
+            Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onOpenChannels) { Text("Все подписки") }
+                if (serverless) OutlinedButton(onClick = onOpenTakeout) { Text("Перенести из YouTube") }
+            }
+
+            if (serverless && (PcAgent.configured || AppSettings.hasServer)) {
+                HorizontalDivider(Modifier.padding(vertical = 16.dp))
+                Text("Архив на ПК", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                Hint("«В архив» и правки заметок уходят на ПК по Wi-Fi, когда ты дома.")
                 Spacer(Modifier.height(8.dp))
                 Text(pcLine, style = MaterialTheme.typography.bodyMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { checks++ }, enabled = busy == null) { Text("Связь с ПК") }
-                    OutlinedButton(onClick = {
-                        takeout.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
-                    }, enabled = busy == null) { Text("Подписки из Takeout…") }
+                if (PcAgent.configured) {
+                    OutlinedButton(onClick = { checks++ }, modifier = Modifier.padding(top = 4.dp)) { Text("Связь с ПК") }
                 }
-            }
-            OutlinedButton(onClick = onOpenChannels, modifier = Modifier.padding(top = 4.dp)) { Text("Подписки") }
-            busy?.let {
-                Spacer(Modifier.height(8.dp))
-                Text(it, style = MaterialTheme.typography.bodyMedium)
-                LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
-            }
-            message?.let {
-                Spacer(Modifier.height(8.dp))
-                Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
             }
 
             HorizontalDivider(Modifier.padding(vertical = 16.dp))
 
             Text("Качество видео", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
-            Text(
+            Hint(
                 "В каком качестве ролик идёт с YouTube; нет такого — ближайшее пониже. " +
-                    "Для одного ролика его меняют в плеере («Качество»). Скачанное на " +
-                    "телефон и ролики с ПК играют в том качестве, в каком скачаны.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    "Для одного ролика его меняют в плеере («Качество»). Скачанный ролик " +
+                    "играет в том качестве, в каком скачан.",
             )
             Spacer(Modifier.height(8.dp))
             for (height in AppSettings.PLAY_QUALITIES) {
@@ -175,11 +169,9 @@ fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit) {
 
             Text("Экран, пока идёт видео", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
-            Text(
+            Hint(
                 "Сколько экран не гаснет без касаний, пока играет видео. Потом гаснет, " +
                     "а звук играет дальше. Коснулся экрана — отсчёт заново.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(8.dp))
             for (minutes in AppSettings.SCREEN_ON_CHOICES) {
@@ -192,13 +184,11 @@ fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit) {
 
             Text("Экран на паузе и после таймера сна", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
-            Text(
+            Hint(
                 "Сколько экран ещё горит, когда видео на паузе, кончилось или его " +
                     "остановил таймер сна, — даже при «Не гаснет, пока идёт видео». " +
                     "Отсчёт от остановки или последнего касания. Касался экрана недавно — " +
                     "дальше как обычно у телефона.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(8.dp))
             for (seconds in AppSettings.PAUSE_SCREEN_CHOICES) {
@@ -248,12 +238,19 @@ fun SettingsScreen(onBack: () -> Unit, onOpenChannels: () -> Unit) {
 
 private suspend fun pcSummary(): String = withContext(Dispatchers.IO) {
     if (!PcAgent.configured) return@withContext "Ключа ПК в сборке нет — архив без сервера не работает."
-    val (subscriptions, queued) = LocalHub.counts()
+    val queued = LocalHub.counts().second
     val pc = PcAgent.base?.let { "ПК дома: ${it.removePrefix("http://")}" + if (PcAgent.online) "" else " (не отвечает)" }
         ?: "ПК в домашней сети не найден"
-    listOf(pc, "подписок: $subscriptions", "ждут отправки на ПК: $queued".takeIf { queued > 0 })
-        .filterNotNull().joinToString(" · ")
+    listOfNotNull(pc, "ждут отправки на ПК: $queued".takeIf { queued > 0 }).joinToString(" · ")
 }
+
+/** Пояснение под заголовком раздела. */
+@Composable
+private fun Hint(text: String) = Text(
+    text,
+    style = MaterialTheme.typography.bodySmall,
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+)
 
 @Composable
 private fun Choice(label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {

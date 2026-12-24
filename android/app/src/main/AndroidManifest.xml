@@ -43,10 +43,12 @@
         </activity>
 
         <!-- «Поделиться» → «Найти в архиве»: есть ли ролик в архиве и что о нём
-             записано — открывается экран «Архив» с поиском по ссылке. -->
+             записано — открывается экран «Архив» с поиском по ссылке. Архиву негде
+             лежать (ни сервера, ни ПК) — и пункта нет. -->
         <activity-alias
             android:name=".FindInArchive"
             android:targetActivity=".MainActivity"
+            android:enabled="${archive}"
             android:exported="true"
             android:label="@string/find_label">
             <intent-filter>

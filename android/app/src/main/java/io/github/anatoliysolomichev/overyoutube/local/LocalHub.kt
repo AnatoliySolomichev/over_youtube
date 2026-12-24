@@ -349,8 +349,11 @@ object LocalHub : FeedApi {
         )
     }
 
+    /** Вышедшее до подписки (addEntries) в историю не идёт: оно встало просмотренным
+     *  в тот же миг, как попало в базу, — человек его не видел. */
     fun historyNow(limit: Int): List<FeedItem> = query(
         "$ITEM WHERE f.state IN ('watched', 'dismissed', 'archived') AND f.state_at IS NOT NULL " +
+            "AND NOT (f.state = 'watched' AND f.state_at = f.added_at) " +
             "ORDER BY f.state_at DESC, f.video_id LIMIT ${limit.coerceIn(1, 500)}",
         map = ::item,
     )
@@ -437,17 +440,42 @@ object LocalHub : FeedApi {
         return true
     }
 
+    /** Подписки из выгрузки Google: id канала → название. Возвращает, сколько новых. */
+    fun subscribeAll(channels: Map<String, String>, source: String): Int = transaction {
+        channels.count { (id, title) -> subscribeNow(id, title, source) }
+    }
+
+    /** Подписки есть, а роликов ещё ни одного: лента собирается впервые. */
+    suspend fun neverGathered(): Boolean = io {
+        exists("SELECT 1 FROM channels WHERE subscribed_at IS NOT NULL") && !exists("SELECT 1 FROM feed")
+    }
+
     fun unsubscribeNow(channelId: String): Boolean =
         write("UPDATE channels SET subscribed_at = NULL WHERE channel_id = ? AND subscribed_at IS NOT NULL", channelId) > 0
 
-    data class Due(val channelId: String, val checkedAt: Double?, val failCount: Int, val newest: Double?)
+    /** everOk — хоть одна проверка удалась. */
+    data class Due(
+        val channelId: String, val checkedAt: Double?, val failCount: Int, val newest: Double?,
+        val everOk: Boolean = true,
+    )
 
     /** Каналы с подпиской и когда их проверяли; первыми — ни разу не проверенные. */
     fun channelsForRefresh(): List<Due> = query(
-        "SELECT c.channel_id, c.checked_at, c.fail_count, (SELECT MAX(f.published_at) FROM feed f " +
+        "SELECT c.channel_id, c.checked_at, c.ok_at, c.fail_count, (SELECT MAX(f.published_at) FROM feed f " +
             "WHERE f.channel_id = c.channel_id AND f.source = 'rss') AS newest FROM channels c " +
             "WHERE c.subscribed_at IS NOT NULL ORDER BY c.checked_at IS NOT NULL, c.checked_at",
-    ) { c -> Due(c.str("channel_id")!!, c.dbl("checked_at"), (c.lng("fail_count") ?: 0).toInt(), c.dbl("newest")) }
+    ) { c ->
+        Due(
+            c.str("channel_id")!!, c.dbl("checked_at"), (c.lng("fail_count") ?: 0).toInt(), c.dbl("newest"),
+            everOk = c.dbl("ok_at") != null,
+        )
+    }
+
+    /** Канал ответил: его ролики и отметка о проверке — одной записью на диск. При
+     *  первом обходе каналов сотни, и каждая запись заметна. */
+    fun saveChecked(channelId: String, feed: Rss.ChannelFeed): Int = transaction {
+        addEntries(feed.entries).also { recordCheck(channelId, null, feed.title) }
+    }
 
     fun recordCheck(channelId: String, error: String?, title: String) {
         val now = now()

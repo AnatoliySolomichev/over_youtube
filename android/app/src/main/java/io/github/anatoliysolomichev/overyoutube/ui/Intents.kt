@@ -3,6 +3,7 @@ package io.github.anatoliysolomichev.overyoutube.ui
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.core.net.toUri
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
 
@@ -22,6 +23,15 @@ fun openInYouTube(context: Context, item: FeedItem) {
         context.startActivity(Intent(view).setPackage(YOUTUBE_PACKAGE))
     } catch (_: ActivityNotFoundException) {
         context.startActivity(view)
+    }
+}
+
+/** Страница в браузере. */
+fun openWeb(context: Context, url: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, "Браузера на телефоне нет. Адрес: $url", Toast.LENGTH_LONG).show()
     }
 }
 

@@ -32,6 +32,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -71,7 +72,9 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
+import io.github.anatoliysolomichev.overyoutube.AppSettings
 import io.github.anatoliysolomichev.overyoutube.data.FeedItem
+import io.github.anatoliysolomichev.overyoutube.local.LocalRefresher
 import io.github.anatoliysolomichev.overyoutube.player.PlayerController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -79,6 +82,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun FeedScreen(
     vm: FeedViewModel = viewModel(),
+    transfer: TransferViewModel = viewModel(),
     onOpenPc: () -> Unit = {},
     onOpenPlayer: () -> Unit = {},
     onOpenHistory: () -> Unit = {},
@@ -177,6 +181,14 @@ fun FeedScreen(
         onOpenPlayer()
     }
 
+    // Без сервера первый запуск — пустая лента без подписок: вместо неё — с чего начать.
+    val serverless by AppSettings.serverless.collectAsStateWithLifecycle()
+    val progress by LocalRefresher.progress.collectAsStateWithLifecycle()
+    val empty = state.items.isEmpty()
+    val loading = state.loading || (serverless && empty && state.channels == null)
+    val firstStart = serverless && empty && state.channels?.isEmpty() == true && !state.gathering
+    val gathering = state.gathering || (serverless && empty && !firstStart && progress != null)
+
     // Новые ролики, попавшие на экран, считаются увиденными — плашка «↑ N новых» тает.
     LaunchedEffect(listState, state.fresh.isNotEmpty()) {
         if (state.fresh.isEmpty()) return@LaunchedEffect
@@ -188,12 +200,12 @@ fun FeedScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
+                    // Ленты ещё нет — и считать в ней нечего: одно название.
+                    if (firstStart || gathering) Text("over_youtube")
+                    else Column {
                         Text("Лента")
-                        val subtitle = state.error ?: if (state.loading) "" else
-                            "непросмотренных: ${state.items.size}"
                         Text(
-                            subtitle,
+                            state.error ?: if (loading) "" else "непросмотренных: ${state.items.size}",
                             style = MaterialTheme.typography.labelMedium,
                             color = if (state.error != null) MaterialTheme.colorScheme.error
                             else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -225,16 +237,19 @@ fun FeedScreen(
                                 leadingIcon = { Icon(Icons.Refresh, contentDescription = null) },
                                 onClick = { overflow = false; vm.load(pulled = true) },
                             )
-                            DropdownMenuItem(
-                                text = { Text("Архив") },
-                                leadingIcon = { Icon(Icons.Archive, contentDescription = null) },
-                                onClick = { overflow = false; onOpenArchive() },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Теги") },
-                                leadingIcon = { Icon(Icons.Tag, contentDescription = null) },
-                                onClick = { overflow = false; onOpenTags() },
-                            )
+                            // Теги — только для заметок архива: без него ни того, ни другого.
+                            if (AppSettings.hasArchive) {
+                                DropdownMenuItem(
+                                    text = { Text("Архив") },
+                                    leadingIcon = { Icon(Icons.Archive, contentDescription = null) },
+                                    onClick = { overflow = false; onOpenArchive() },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Теги") },
+                                    leadingIcon = { Icon(Icons.Tag, contentDescription = null) },
+                                    onClick = { overflow = false; onOpenTags() },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Подписки") },
                                 leadingIcon = { Icon(Icons.Check, contentDescription = null) },
@@ -258,8 +273,10 @@ fun FeedScreen(
             modifier = Modifier.padding(padding).fillMaxSize(),
         ) {
             when {
-                state.loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-                state.items.isEmpty() -> EmptyFeed(state.error)
+                loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                gathering -> Gathering(progress, first = state.gathering)
+                firstStart -> FirstStart(transfer, onAddChannel = onOpenChannels)
+                empty -> EmptyFeed(state.error, serverless, channels = state.channels?.size ?: 0)
                 else -> LazyColumn(
                     state = listState,
                     reverseLayout = true,
@@ -283,7 +300,7 @@ fun FeedScreen(
                 }
             }
 
-            if (state.fresh.isNotEmpty()) {
+            if (state.fresh.isNotEmpty() && !loading && !gathering) {
                 FreshPill(
                     count = state.fresh.size,
                     modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
@@ -339,8 +356,37 @@ fun FeedScreen(
     }
 }
 
+/** Лента пуста, каналы проверяются: видно ход, а не растущий список. first — подписки
+ *  только что перенесли. */
 @Composable
-private fun EmptyFeed(error: String?) {
+private fun Gathering(progress: LocalRefresher.Progress?, first: Boolean) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(if (first) "Собираю ленту" else "Проверяю каналы", style = MaterialTheme.typography.titleLarge)
+        Spacer(Modifier.height(16.dp))
+        val bar = Modifier.fillMaxWidth()
+        if (progress == null) LinearProgressIndicator(bar)
+        else LinearProgressIndicator(progress = { progress.done.toFloat() / progress.total }, modifier = bar)
+        Spacer(Modifier.height(12.dp))
+        Text(
+            listOfNotNull(
+                progress?.let { "Проверено каналов: ${it.done} из ${it.total}." },
+                ("В ленту встанут ролики за последнюю неделю. Смотрится она снизу вверх: " +
+                    "внизу самые старые, новое добавляется сверху.").takeIf { first },
+            ).joinToString("\n\n"),
+            style = MaterialTheme.typography.bodyMedium,
+            textAlign = TextAlign.Center,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun EmptyFeed(error: String?, serverless: Boolean, channels: Int) {
+    val trouble by LocalRefresher.trouble.collectAsStateWithLifecycle()
     // Прокручиваемый, иначе «потянуть, чтобы обновить» на пустом экране не сработает.
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(32.dp),
@@ -348,9 +394,16 @@ private fun EmptyFeed(error: String?) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = error?.let { "$it\n\nПотяни вниз, чтобы повторить." }
-                ?: "В ленте пусто.\n\nПодписки появятся после импорта из Google Takeout. " +
-                "А любой ролик можно добавить из YouTube: «Поделиться» → over_youtube.",
+            text = when {
+                error != null -> "$error\n\nПотяни вниз, чтобы повторить."
+                !serverless -> "В ленте пусто.\n\nПодписки появятся после импорта из Google Takeout. " +
+                    "А любой ролик можно добавить из YouTube: «Поделиться» → over_youtube."
+                trouble == LocalRefresher.Trouble.OFFLINE -> "Каналов в подписках: $channels. Проверить их не вышло: " +
+                    "нет связи с YouTube.\n\nПотяни вниз, чтобы попробовать ещё раз."
+                trouble == LocalRefresher.Trouble.REFUSED -> "Каналов в подписках: $channels, но YouTube не ответил " +
+                    "ни по одному.\n\nПотяни вниз, чтобы попробовать ещё раз, или загляни позже."
+                else -> "Новых роликов нет.\n\nВыйдут — появятся здесь сами. Потяни вниз, чтобы проверить каналы сейчас."
+            },
             style = MaterialTheme.typography.bodyLarge,
             textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -568,8 +621,8 @@ internal fun ItemMenu(
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onShare: () -> Unit,
-    /** null — ролик уже в архиве. */
-    onArchive: (() -> Unit)?,
+    /** «В архив…» или «Заметка…»; архиву негде лежать — пункта нет. */
+    onArchive: () -> Unit,
     /** Только если ролик лежит на ПК. */
     onDeletePc: (() -> Unit)? = null,
     /** Своим плеером — там, где нажатие на ролик открывает меню. */
@@ -623,7 +676,7 @@ internal fun ItemMenu(
                     }
                 }
             }
-            if (onArchive != null) {
+            if (AppSettings.hasArchive) {
                 MenuEntry(Icons.Archive, if (item.inArchive) "Заметка…" else "В архив…", then(onArchive))
             }
             if (onDeletePc != null) MenuEntry(Icons.Trash, "Удалить с ПК", then(onDeletePc))

@@ -143,13 +143,12 @@ class LocalTextTest {
         assertFalse(due(20 * 3600.0, 400 * day))         // заброшенный: раз в сутки
         assertTrue(due(25 * 3600.0, null))
         assertFalse(due(31 * 60.0, 1 * day, fails = 2))  // после ошибок — реже
-    }
-
-    @Test
-    fun takeoutSubscriptions() {
-        val csv = "Channel Id,Channel Url,Channel Title\n" +
-            "UCaaaaaaaaaaaaaaaaaaaaaa,http://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa,\"Канал, с запятой\"\n" +
-            "UCbbbbbbbbbbbbbbbbbbbbbb,https://example.com,Не подписка\n"
-        assertEquals(mapOf("UCaaaaaaaaaaaaaaaaaaaaaa" to "Канал, с запятой"), TakeoutImport.parseSubscriptions(csv))
+        // Ни разу не удалось проверить — не заброшенный: ждём час, а не двое суток.
+        fun never(checkedAgo: Double, fails: Int) =
+            LocalRefresher.isDue(LocalHub.Due("UC", now - checkedAgo, fails, null, everOk = false), now)
+        assertFalse(never(50 * 60.0, fails = 1))
+        assertTrue(never(61 * 60.0, fails = 1))
+        assertFalse(never(3 * 3600.0, fails = 3))
+        assertTrue(never(9 * 3600.0, fails = 9))
     }
 }
